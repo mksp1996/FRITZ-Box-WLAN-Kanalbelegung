@@ -1,0 +1,14 @@
+{
+  "domain": "fritzbox_wlan_channels",
+  "name": "FRITZ!Box WLAN-Kanalbelegung",
+  "codeowners": [
+    "@mksp1996"
+  ],
+  "config_flow": true,
+  "documentation": "https://github.com/mksp1996/FRITZ-Box-WLAN-Kanalbelegung",
+  "iot_class": "local_polling",
+  "integration_type": "hub",
+  "requirements": [],
+  "version": "0.6.1",
+  "issue_tracker": "https://github.com/mksp1996/FRITZ-Box-WLAN-Kanalbelegung/issues"
+}

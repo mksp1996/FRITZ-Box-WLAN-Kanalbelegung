@@ -1,0 +1,18 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "FRITZ!Box WLAN-Kanalbelegung",
+        "description": "Verbindung zur FRITZ!Box herstellen. Benutzername kann leer bleiben, falls nicht benötigt.",
+        "data": {
+          "host": "Adresse der FRITZ!Box",
+          "username": "Benutzername",
+          "password": "Kennwort"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Verbindung oder Anmeldung fehlgeschlagen. Adresse und Zugangsdaten prüfen."
+    }
+  }
+}

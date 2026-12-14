@@ -1,0 +1,341 @@
+"""Sensors for FRITZ!Box WLAN channel and radio environment data."""
+from __future__ import annotations
+
+from homeassistant.components.sensor import SensorEntity
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
+
+from .const import DOMAIN
+
+BANDS = (
+    ("24ghz", "2,4 GHz"),
+    ("5ghz", "5 GHz"),
+    ("6ghz", "6 GHz"),
+)
+
+
+def _environment_root(data: dict) -> dict:
+    if not isinstance(data, dict):
+        return {}
+    env = data.get("environment", {})
+    return env if isinstance(env, dict) else {}
+
+
+def _environment(data: dict) -> dict:
+    """Return the inner environment.data object where band data usually lives."""
+    env = _environment_root(data)
+    nested = env.get("data")
+    return nested if isinstance(nested, dict) else env
+
+
+def _band_data(data: dict, band_key: str) -> dict:
+    value = _environment(data).get(band_key, {})
+    return value if isinstance(value, dict) else {}
+
+
+def _scanlist(data: dict) -> list[dict]:
+    """AVM firmware variants put scanlist either beside or inside environment.data."""
+    root = _environment_root(data)
+    entries = _environment(data).get("scanlist")
+    if not isinstance(entries, list):
+        entries = root.get("scanlist", [])
+    return [item for item in entries if isinstance(item, dict)] if isinstance(entries, list) else []
+
+
+def _foreign_networks(data: dict, band_key: str) -> list[dict]:
+    return [
+        item for item in _scanlist(data)
+        if item.get("isEnvNet") is True and item.get("bandId") == band_key
+    ]
+
+
+
+def _airtime_samples(band: dict) -> list[dict]:
+    """Decode AVM's airtimedata series into the two percentage curves.
+
+    FRITZ!OS emits a comma-separated header followed by ``tx:rx`` samples.
+    The values are the two series shown in AVM's channel-utilization chart:
+    own transmissions and received/foreign WLAN activity.
+    """
+    raw = band.get("airtimedata")
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    parts = raw.strip().split(",")
+    if len(parts) < 4:
+        return []
+    try:
+        timestamp = int(parts[0])
+    except (TypeError, ValueError):
+        timestamp = None
+    try:
+        interval = int(parts[2])
+    except (TypeError, ValueError):
+        interval = None
+    samples = []
+    for index, token in enumerate(parts[3:]):
+        pair = token.strip().split(":", 1)
+        if len(pair) != 2:
+            continue
+        try:
+            tx, rx = (float(pair[0]), float(pair[1]))
+        except (TypeError, ValueError):
+            continue
+        # Reject malformed firmware values instead of displaying invented data.
+        if not (0 <= tx <= 100 and 0 <= rx <= 100):
+            continue
+        samples.append({
+            "index": index,
+            "tx_percent": tx,
+            "rx_percent": rx,
+            "total_percent": min(100.0, tx + rx),
+        })
+    if timestamp is not None and samples:
+        for sample in samples:
+            sample["timestamp"] = timestamp + sample["index"] * (interval or 1)
+    return samples
+
+
+def _channel_entries(data: dict, band_key: str) -> list[dict]:
+    channels = _band_data(data, band_key).get("channels", [])
+    return [item for item in channels if isinstance(item, dict)] if isinstance(channels, list) else []
+
+
+def _used_channel(band: dict):
+    value = band.get("usedChannel")
+    if value is None or value == 0:
+        value = band.get("currentChannel")
+    try:
+        value = int(value)
+        return value if value > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _channel_width(band: dict):
+    """Get width from the channel entry matching the active/used channel."""
+    used = _used_channel(band)
+    channels = band.get("channels", [])
+    if not isinstance(channels, list):
+        return None
+    candidates = [c for c in channels if isinstance(c, dict)]
+    match = next((c for c in candidates if c.get("usedChannel") is True), None)
+    if match is None and used is not None:
+        match = next((c for c in candidates if str(c.get("value")) == str(used)), None)
+    if match is None:
+        match = next((c for c in candidates if c.get("active") is True), None)
+    if not match:
+        return None
+    raw = match.get("channelwidth")
+    try:
+        return int(str(raw).replace("MHz", "").strip())
+    except (TypeError, ValueError):
+        return None
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities) -> None:
+    coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
+    data = coordinator.data or {}
+    entities = []
+    for band_key, label in BANDS:
+        entities.append(FritzBoxBandSensor(coordinator, entry, band_key, label))
+        entities.append(FritzBoxForeignNetworksSensor(coordinator, entry, band_key, label))
+        entities.append(FritzBoxChannelWidthSensor(coordinator, entry, band_key, label))
+        entities.append(FritzBoxAirtimeSensor(coordinator, entry, band_key, label))
+
+        # One numeric sensor per channel allows native HA history/graph cards
+        # to plot channel occupancy over time.
+        seen = set()
+        for channel in _channel_entries(data, band_key):
+            try:
+                channel_number = int(channel.get("value"))
+            except (TypeError, ValueError):
+                continue
+            if channel_number in seen:
+                continue
+            seen.add(channel_number)
+            entities.append(FritzBoxChannelOccupancySensor(
+                coordinator, entry, band_key, label, channel_number
+            ))
+    async_add_entities(entities)
+
+
+class _FritzBoxEntity(CoordinatorEntity, SensorEntity):
+    _attr_icon = "mdi:wifi"
+
+    def __init__(self, coordinator, entry: ConfigEntry, band_key: str, label: str, suffix: str):
+        super().__init__(coordinator)
+        self.band_key = band_key
+        self.label = label
+        host = entry.data.get("host", "")
+        host_label = host.replace("http://", "").replace("https://", "").rstrip("/")
+        self._host = host
+        self._entry = entry
+        if suffix == "Kanal":
+            # Preserve the entity IDs from v0.1-v0.3 during upgrades.
+            legacy_key = {"24ghz": "2_4_ghz", "5ghz": "5_ghz", "6ghz": "6_ghz"}[band_key]
+            self._attr_name = f"{host_label} – WLAN Kanal {label}"
+            self._attr_unique_id = f"{entry.entry_id}_{legacy_key}_channel"
+        else:
+            self._attr_name = f"{host_label} – WLAN {label} {suffix}"
+            self._attr_unique_id = f"{entry.entry_id}_{band_key}_{suffix.lower().replace(' ', '_')}"
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)},
+            name=entry.title,
+            manufacturer="AVM",
+            model="FRITZ!Box / Mesh-Knoten",
+            configuration_url=host or None,
+        )
+
+    @property
+    def band(self) -> dict:
+        return _band_data(self.coordinator.data or {}, self.band_key)
+
+    @property
+    def extra_state_attributes(self):
+        band = self.band
+        return {
+            "frequency_band": self.label,
+            "router_host": self._host,
+            "supported": bool(band),
+            "current_channel": _used_channel(band),
+            "channel_width_mhz": _channel_width(band),
+            "foreign_network_count": len(_foreign_networks(self.coordinator.data or {}, self.band_key)),
+            "foreign_networks": _foreign_networks(self.coordinator.data or {}, self.band_key),
+            "last_scan_time": band.get("lastScantime"),
+        }
+
+
+class FritzBoxBandSensor(_FritzBoxEntity):
+    """Current primary channel."""
+
+    def __init__(self, coordinator, entry, band_key, label):
+        super().__init__(coordinator, entry, band_key, label, "Kanal")
+        self._attr_native_unit_of_measurement = None
+        self._attr_icon = "mdi:wifi"
+
+    @property
+    def native_value(self):
+        return _used_channel(self.band)
+
+    @property
+    def extra_state_attributes(self):
+        attrs = super().extra_state_attributes
+        attrs.update({
+            "current_wlan_mode": self.band.get("currentWlanMode"),
+            "channel_select_mode": _environment(self.coordinator.data or {}).get("channelSelectMode"),
+            "channels": self.band.get("channels", []),
+        })
+        return attrs
+
+
+class FritzBoxChannelWidthSensor(_FritzBoxEntity):
+    """Configured/active channel width in MHz."""
+
+    _attr_icon = "mdi:arrow-expand-horizontal"
+    _attr_native_unit_of_measurement = "MHz"
+
+    def __init__(self, coordinator, entry, band_key, label):
+        super().__init__(coordinator, entry, band_key, label, "Kanalbreite")
+
+    @property
+    def native_value(self):
+        return _channel_width(self.band)
+
+
+class FritzBoxForeignNetworksSensor(_FritzBoxEntity):
+    """Count of external access points found on this frequency band."""
+
+    _attr_native_unit_of_measurement = "Netze"
+    _attr_icon = "mdi:wifi-strength-2"
+
+    def __init__(self, coordinator, entry, band_key, label):
+        super().__init__(coordinator, entry, band_key, label, "Fremdnetze")
+
+    @property
+    def native_value(self):
+        if not self.band:
+            return None
+        return len(_foreign_networks(self.coordinator.data or {}, self.band_key))
+
+    @property
+    def extra_state_attributes(self):
+        attrs = super().extra_state_attributes
+        attrs["networks"] = _foreign_networks(self.coordinator.data or {}, self.band_key)
+        return attrs
+
+
+class FritzBoxChannelOccupancySensor(_FritzBoxEntity):
+    """Number of access points reported on a particular channel by AVM."""
+
+    _attr_icon = "mdi:chart-bar"
+    _attr_native_unit_of_measurement = "Netze"
+    _attr_state_class = "measurement"
+
+    def __init__(self, coordinator, entry, band_key, label, channel_number: int):
+        self.channel_number = channel_number
+        super().__init__(coordinator, entry, band_key, label, f"Kanal {channel_number} Netze")
+        self._attr_unique_id = f"{entry.entry_id}_{band_key}_channel_{channel_number}_networks"
+
+    @property
+    def _channel(self):
+        return next(
+            (item for item in _channel_entries(self.coordinator.data or {}, self.band_key)
+             if str(item.get("value")) == str(self.channel_number)),
+            {},
+        )
+
+    @property
+    def native_value(self):
+        value = self._channel.get("envApCount")
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    @property
+    def extra_state_attributes(self):
+        attrs = super().extra_state_attributes
+        attrs.update({
+            "channel": self.channel_number,
+            "is_current_channel": self._channel.get("usedChannel") is True
+                or _used_channel(self.band) == self.channel_number,
+            "channel_width_mhz": self._channel.get("channelwidth"),
+            "interference": self._channel.get("interference"),
+            "dfs": self._channel.get("dfs"),
+            "blocked": self._channel.get("blocked"),
+            "clear": self._channel.get("clear"),
+        })
+        return attrs
+
+
+class FritzBoxAirtimeSensor(_FritzBoxEntity):
+    """Latest measured radio-channel utilization from AVM airtime samples."""
+
+    _attr_icon = "mdi:chart-areaspline"
+    _attr_native_unit_of_measurement = "%"
+    _attr_suggested_display_precision = 1
+    _attr_state_class = "measurement"
+
+    def __init__(self, coordinator, entry, band_key, label):
+        super().__init__(coordinator, entry, band_key, label, "Funkauslastung")
+
+    @property
+    def native_value(self):
+        samples = _airtime_samples(self.band)
+        return round(samples[-1]["total_percent"], 1) if samples else None
+
+    @property
+    def extra_state_attributes(self):
+        attrs = super().extra_state_attributes
+        samples = _airtime_samples(self.band)
+        attrs.update({
+            "tx_percent": samples[-1]["tx_percent"] if samples else None,
+            "rx_percent": samples[-1]["rx_percent"] if samples else None,
+            "airtime_samples": samples[-120:],
+            "airtime_sample_count": len(samples),
+            "airtime_source": "FRITZ!OS airtimedata",
+            "airtime_note": "Summe der beiden AVM-Kurven, auf 100 % begrenzt",
+        })
+        return attrs
