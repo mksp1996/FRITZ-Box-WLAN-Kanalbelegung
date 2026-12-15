@@ -143,6 +143,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         entities.append(FritzBoxForeignNetworksSensor(coordinator, entry, band_key, label))
         entities.append(FritzBoxChannelWidthSensor(coordinator, entry, band_key, label))
         entities.append(FritzBoxAirtimeSensor(coordinator, entry, band_key, label))
+        entities.append(FritzBoxAirtimeComponentSensor(
+            coordinator, entry, band_key, label, "tx_percent", "Senden"
+        ))
+        entities.append(FritzBoxAirtimeComponentSensor(
+            coordinator, entry, band_key, label, "rx_percent", "Empfangen"
+        ))
 
         # One numeric sensor per channel allows native HA history/graph cards
         # to plot channel occupancy over time.
@@ -337,5 +343,37 @@ class FritzBoxAirtimeSensor(_FritzBoxEntity):
             "airtime_sample_count": len(samples),
             "airtime_source": "FRITZ!OS airtimedata",
             "airtime_note": "Summe der beiden AVM-Kurven, auf 100 % begrenzt",
+        })
+        return attrs
+
+
+
+class FritzBoxAirtimeComponentSensor(_FritzBoxEntity):
+    """Separate TX/RX measurement for reliable Home Assistant history graphs."""
+
+    _attr_icon = "mdi:chart-line"
+    _attr_native_unit_of_measurement = "%"
+    _attr_suggested_display_precision = 1
+    _attr_state_class = "measurement"
+
+    def __init__(self, coordinator, entry, band_key, label, metric: str, suffix: str):
+        self.metric = metric
+        super().__init__(coordinator, entry, band_key, label, f"Funkauslastung {suffix}")
+
+    @property
+    def native_value(self):
+        samples = _airtime_samples(self.band)
+        if not samples:
+            return None
+        return round(samples[-1][self.metric], 1)
+
+    @property
+    def extra_state_attributes(self):
+        attrs = super().extra_state_attributes
+        attrs.update({
+            "measurement": "tx" if self.metric == "tx_percent" else "rx",
+            "airtime_source": "FRITZ!OS airtimedata",
+            "sample_timestamp": _airtime_samples(self.band)[-1].get("timestamp")
+                if _airtime_samples(self.band) else None,
         })
         return attrs
