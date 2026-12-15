@@ -5,7 +5,6 @@ import aiohttp
 import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
-from homeassistant.core import callback
 
 from .client import FritzBoxApiError, FritzBoxClient
 from .const import CONF_HOST, DOMAIN
@@ -41,8 +40,3 @@ class FritzBoxWlanConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             vol.Required(CONF_PASSWORD): str,
         })
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
-
-    @staticmethod
-    @callback
-    def async_get_options_flow(config_entry):
-        return None
