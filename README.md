@@ -57,7 +57,7 @@ Für jedes vom Router unterstützte Frequenzband werden folgende Sensorarten ang
 | WLAN Kanal | Aktuell verwendeter Kanal |
 | WLAN Kanalbreite | Kanalbreite in MHz |
 | WLAN Fremdnetze | Anzahl erkannter fremder WLAN-Netze |
-| WLAN Funkauslastung | Letzter aus den AVM-Airtime-Kurven berechneter Wert |
+| WLAN Funkauslastung | Bisheriger kombinierter Wert aus den AVM-Airtime-Kurven (vorläufig) |\n| WLAN Funkauslastung Senden | Separater TX-Messwert in Prozent, mit Verlauf |\n| WLAN Funkauslastung Empfangen | Separater RX-Messwert in Prozent, mit Verlauf |
 | Kanal-Netze | Anzahl der von AVM auf diesem einzelnen Kanal erkannten Access Points |
 
 Zusätzliche Attribute enthalten – sofern von FRITZ!OS geliefert – unter anderem Kanalinformationen, erkannte Netzwerke, DFS-/Blockierungsinformationen, Messzeitpunkte sowie getrennte Sende- und Empfangswerte.
@@ -93,6 +93,33 @@ title: FRITZ!Box WLAN-Kanalbelegung
 
 Die Karte erkennt die Router anhand der Attribute der Integration-Sensoren automatisch. Sie zeigt die verfügbaren Frequenzbänder, Kanalbelegung, Kanalbreite, Fremdnetze und – sofern vorhanden – Airtime-Messwerte.
 
+## Verlaufsdiagramme
+
+Die Integration stellt die von FRITZ!OS gelieferten Sende- und Empfangswerte jetzt als **eigene numerische Sensoren** bereit. Home Assistant kann deren Zustände dadurch im Verlauf speichern und in Diagrammen darstellen. Die Sensoren werden im 60-Sekunden-Takt aktualisiert, sofern die FRITZ!Box Messwerte liefert.
+
+### Verlaufskarte im Dashboard
+
+Füge eine **Verlaufsdiagramm-Karte** hinzu und wähle die beiden neuen Sensoren für das gewünschte Frequenzband aus. Alternativ kannst du YAML verwenden. Ersetze die Beispiel-Entity-IDs durch die tatsächlichen IDs aus **Einstellungen → Geräte & Dienste → Entitäten**:
+
+```yaml
+type: history-graph
+title: WLAN-Auslastung 2,4 GHz
+hours_to_show: 24
+refresh_interval: 60
+entities:
+  - entity: sensor.fritz_box_wlan_2_4_ghz_funkauslastung_senden
+    name: Senden
+  - entity: sensor.fritz_box_wlan_2_4_ghz_funkauslastung_empfangen
+    name: Empfangen
+```
+
+Du kannst die gleiche Karte für 5 GHz und 6 GHz anlegen. In der UI-Kartenbearbeitung lassen sich die tatsächlichen Sensoren bequem über die Entitätssuche auswählen.
+
+### Langzeitverlauf
+
+Die Verlaufsdiagramm-Karte verwendet die von Home Assistant aufgezeichneten Zustände. Für längere Zeiträume (Wochen/Monate) müssen die Sensoren Langzeitstatistiken unterstützen und die Recorder-/Statistikdatenbank muss aktiv sein. Die neuen TX-/RX-Sensoren sind als Messwerte (`measurement`) klassifiziert. Prüfe nach dem Update unter **Entwicklerwerkzeuge → Statistik**, ob Home Assistant für die neuen Sensoren Statistiken erzeugt.
+
+**Hinweis:** Die getrennten TX- und RX-Kurven werden unabhängig dargestellt. Der bisherige kombinierte Sensor bleibt aus Kompatibilitätsgründen bestehen und sollte bis zur Prüfung der AVM-Messwertdefinition nicht als präzise Gesamtkanalbelegung interpretiert werden.
 ## Aktualisierungsintervall
 
 Die Integration fragt die FRITZ!Box derzeit standardmäßig alle 60 Sekunden ab. Der Wert ist fest in der Integration hinterlegt.
