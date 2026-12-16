@@ -57,7 +57,9 @@ Für jedes vom Router unterstützte Frequenzband werden folgende Sensorarten ang
 | WLAN Kanal | Aktuell verwendeter Kanal |
 | WLAN Kanalbreite | Kanalbreite in MHz |
 | WLAN Fremdnetze | Anzahl erkannter fremder WLAN-Netze |
-| WLAN Funkauslastung | Bisheriger kombinierter Wert aus den AVM-Airtime-Kurven (vorläufig) |\n| WLAN Funkauslastung Senden | Separater TX-Messwert in Prozent, mit Verlauf |\n| WLAN Funkauslastung Empfangen | Separater RX-Messwert in Prozent, mit Verlauf |
+| WLAN Funkauslastung | Bisheriger kombinierter Wert aus den AVM-Airtime-Kurven (vorläufig) |
+| WLAN Funkauslastung Senden | Separater TX-Messwert in Prozent, mit Verlauf |
+| WLAN Funkauslastung Empfangen | Separater RX-Messwert in Prozent, mit Verlauf |
 | Kanal-Netze | Anzahl der von AVM auf diesem einzelnen Kanal erkannten Access Points |
 
 Zusätzliche Attribute enthalten – sofern von FRITZ!OS geliefert – unter anderem Kanalinformationen, erkannte Netzwerke, DFS-/Blockierungsinformationen, Messzeitpunkte sowie getrennte Sende- und Empfangswerte.
