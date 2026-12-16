@@ -1,5 +1,5 @@
 /* FRITZ!Box WLAN custom Lovelace card - no third-party frontend dependencies. */
-const CARD_VERSION = "0.6.3";
+const CARD_VERSION = "0.7.0";
 
 class FritzboxWlanCard extends HTMLElement {
   constructor() {
