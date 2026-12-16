@@ -9,7 +9,7 @@ Home-Assistant-Integration zur Anzeige der WLAN-Kanalbelegung und Funkumgebung e
 - Anzeige des aktuell verwendeten WLAN-Kanals für 2,4 GHz, 5 GHz und – sofern von der FRITZ!Box geliefert – 6 GHz.
 - Anzeige der Kanalbreite in MHz.
 - Anzahl erkannter fremder WLAN-Netze pro Frequenzband.
-- Sensoren zur Anzahl erkannter Netze je WLAN-Kanal.
+- Sensoren zur Anzahl erkannter Netze je WLAN-Kanal, die bei neu gemeldeten Kanälen automatisch ergänzt werden.
 - Auslesen der von FRITZ!OS gelieferten Airtime-Messreihen.
 - Eigene Lovelace-Karte mit Kanaldiagrammen, Messkurven und Vergleich der eingerichteten FRITZ!Box-/Mesh-Knoten.
 - Lokale Abfrage im Heimnetz; keine externe Cloud-Verbindung ist für den Datenabruf vorgesehen.
@@ -61,6 +61,8 @@ Für jedes vom Router unterstützte Frequenzband werden folgende Sensorarten ang
 | Kanal-Netze | Anzahl der von AVM auf diesem einzelnen Kanal erkannten Access Points |
 
 Zusätzliche Attribute enthalten – sofern von FRITZ!OS geliefert – unter anderem Kanalinformationen, erkannte Netzwerke, DFS-/Blockierungsinformationen, Messzeitpunkte sowie getrennte Sende- und Empfangswerte.
+
+Die Kanal-Netze-Sensoren werden dynamisch erweitert: Meldet die FRITZ!Box nach einem erneuten Scan oder einer Konfigurationsänderung einen bisher nicht vorhandenen Kanal, legt die Integration dafür automatisch einen neuen Sensor an. Bereits angelegte Kanalsensoren werden bei vorübergehend fehlenden Kanälen nicht gelöscht; so bleiben ihre bisherigen Verlaufsdaten erhalten. Der Fremdnetz-Zähler wird bei jeder Aktualisierung aus der aktuellen Scanliste berechnet und benötigt keine einzelnen Sensoren pro erkanntem WLAN.
 
 Nicht jedes Routermodell liefert Daten für alle Frequenzbänder oder Messwerte. Fehlende Werte können daher als **Nicht verfügbar** erscheinen und bedeuten nicht automatisch einen Fehler.
 
