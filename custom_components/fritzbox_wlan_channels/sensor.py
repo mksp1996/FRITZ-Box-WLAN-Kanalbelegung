@@ -102,6 +102,19 @@ def _channel_entries(data: dict, band_key: str) -> list[dict]:
     return [item for item in channels if isinstance(item, dict)] if isinstance(channels, list) else []
 
 
+def _channel_numbers(data: dict, band_key: str) -> set[int]:
+    """Return unique, valid channel numbers currently reported by AVM."""
+    numbers = set()
+    for channel in _channel_entries(data, band_key):
+        try:
+            number = int(channel.get("value"))
+        except (TypeError, ValueError):
+            continue
+        if number > 0:
+            numbers.add(number)
+    return numbers
+
+
 def _used_channel(band: dict):
     value = band.get("usedChannel")
     if value is None or value == 0:
@@ -138,6 +151,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
     coordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     data = coordinator.data or {}
     entities = []
+    known_channels: set[tuple[str, int]] = set()
     for band_key, label in BANDS:
         entities.append(FritzBoxBandSensor(coordinator, entry, band_key, label))
         entities.append(FritzBoxForeignNetworksSensor(coordinator, entry, band_key, label))
@@ -152,19 +166,33 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
         # One numeric sensor per channel allows native HA history/graph cards
         # to plot channel occupancy over time.
-        seen = set()
-        for channel in _channel_entries(data, band_key):
-            try:
-                channel_number = int(channel.get("value"))
-            except (TypeError, ValueError):
-                continue
-            if channel_number in seen:
-                continue
-            seen.add(channel_number)
+        for channel_number in sorted(_channel_numbers(data, band_key)):
+            known_channels.add((band_key, channel_number))
             entities.append(FritzBoxChannelOccupancySensor(
                 coordinator, entry, band_key, label, channel_number
             ))
     async_add_entities(entities)
+
+    # Channel lists can change after a rescan or a FRITZ!OS configuration
+    # change. Add newly discovered channel sensors without duplicating entities.
+    def _add_new_channel_sensors():
+        latest = coordinator.data or {}
+        new_entities = []
+        for band_key, label in BANDS:
+            for channel_number in sorted(_channel_numbers(latest, band_key)):
+                key = (band_key, channel_number)
+                if key in known_channels:
+                    continue
+                known_channels.add(key)
+                new_entities.append(FritzBoxChannelOccupancySensor(
+                    coordinator, entry, band_key, label, channel_number
+                ))
+        if new_entities:
+            async_add_entities(new_entities)
+
+    hass.data[DOMAIN][entry.entry_id]["unsubscribe_dynamic_sensors"] = (
+        coordinator.async_add_listener(_add_new_channel_sensors)
+    )
 
 
 class _FritzBoxEntity(CoordinatorEntity, SensorEntity):
