@@ -1,7 +1,7 @@
 """Sensors for FRITZ!Box WLAN channel and radio environment data."""
 from __future__ import annotations
 
-from homeassistant.components.sensor import SensorEntity
+from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
@@ -171,6 +171,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             entities.append(FritzBoxChannelOccupancySensor(
                 coordinator, entry, band_key, label, channel_number
             ))
+    entities.extend([FritzBoxConnectionStatusSensor(coordinator, entry), FritzBoxLastSuccessfulUpdateSensor(coordinator, entry), FritzBoxDataQualitySensor(coordinator, entry)])
     async_add_entities(entities)
 
     # Channel lists can change after a rescan or a FRITZ!OS configuration
@@ -238,6 +239,9 @@ class _FritzBoxEntity(CoordinatorEntity, SensorEntity):
             "foreign_network_count": len(_foreign_networks(self.coordinator.data or {}, self.band_key)),
             "foreign_networks": _foreign_networks(self.coordinator.data or {}, self.band_key),
             "last_scan_time": band.get("lastScantime"),
+            "connection_ok": self.coordinator.last_update_success,
+            "last_successful_update": (self.coordinator.last_update_success_time.isoformat() if getattr(self.coordinator, "last_update_success_time", None) else None),
+            "last_update_error": ("Abfrage fehlgeschlagen" if not self.coordinator.last_update_success else None),
         }
 
 
@@ -405,3 +409,83 @@ class FritzBoxAirtimeComponentSensor(_FritzBoxEntity):
                 if _airtime_samples(self.band) else None,
         })
         return attrs
+
+ 
+class FritzBoxConnectionStatusSensor(CoordinatorEntity, SensorEntity):
+    """Expose the current FRITZ!Box polling status."""
+
+    _attr_icon = "mdi:lan-connect"
+    _attr_entity_category = "diagnostic"
+
+    def __init__(self, coordinator, entry: ConfigEntry):
+        super().__init__(coordinator)
+        host = entry.data.get("host", "").replace("http://", "").replace("https://", "").rstrip("/")
+        self._attr_name = f"{host} – FRITZ!Box Verbindungsstatus"
+        self._attr_unique_id = f"{entry.entry_id}_connection_status"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry.entry_id)}, name=entry.title, manufacturer="AVM", model="FRITZ!Box / Mesh-Knoten", configuration_url=entry.data.get("host") or None)
+
+    @property
+    def available(self):
+        return True
+
+    @property
+    def native_value(self):
+        return "Verbunden" if self.coordinator.last_update_success else "Fehler"
+
+
+class FritzBoxLastSuccessfulUpdateSensor(CoordinatorEntity, SensorEntity):
+    """Timestamp of the last successful data refresh."""
+
+    _attr_icon = "mdi:clock-check-outline"
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _attr_entity_category = "diagnostic"
+
+    def __init__(self, coordinator, entry: ConfigEntry):
+        super().__init__(coordinator)
+        host = entry.data.get("host", "").replace("http://", "").replace("https://", "").rstrip("/")
+        self._attr_name = f"{host} – Letzte erfolgreiche Aktualisierung"
+        self._attr_unique_id = f"{entry.entry_id}_last_successful_update"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry.entry_id)}, name=entry.title, manufacturer="AVM", model="FRITZ!Box / Mesh-Knoten", configuration_url=entry.data.get("host") or None)
+
+    @property
+    def available(self):
+        return True
+
+    @property
+    def native_value(self):
+        return getattr(self.coordinator, "last_update_success_time", None)
+
+
+class FritzBoxDataQualitySensor(CoordinatorEntity, SensorEntity):
+    """Count malformed channel records in the latest FRITZ!OS response."""
+
+    _attr_icon = "mdi:database-alert-outline"
+    _attr_native_unit_of_measurement = "Einträge"
+    _attr_entity_category = "diagnostic"
+
+    def __init__(self, coordinator, entry: ConfigEntry):
+        super().__init__(coordinator)
+        host = entry.data.get("host", "").replace("http://", "").replace("https://", "").rstrip("/")
+        self._attr_name = f"{host} – Ungültige Kanaleinträge"
+        self._attr_unique_id = f"{entry.entry_id}_invalid_channel_entries"
+        self._attr_device_info = DeviceInfo(identifiers={(DOMAIN, entry.entry_id)}, name=entry.title, manufacturer="AVM", model="FRITZ!Box / Mesh-Knoten", configuration_url=entry.data.get("host") or None)
+
+    @property
+    def native_value(self):
+        data = self.coordinator.data or {}
+        invalid = 0
+        for band_key, _label in BANDS:
+            channels = _band_data(data, band_key).get("channels", [])
+            if not isinstance(channels, list):
+                invalid += 1
+                continue
+            for channel in channels:
+                if not isinstance(channel, dict):
+                    invalid += 1
+                    continue
+                try:
+                    if int(channel.get("value")) <= 0:
+                        invalid += 1
+                except (TypeError, ValueError):
+                    invalid += 1
+        return invalid
