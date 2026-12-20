@@ -68,6 +68,18 @@ Die Kanal-Netze-Sensoren werden dynamisch erweitert: Meldet die FRITZ!Box nach e
 
 Nicht jedes Routermodell liefert Daten für alle Frequenzbänder oder Messwerte. Fehlende Werte können daher als **Nicht verfügbar** erscheinen und bedeuten nicht automatisch einen Fehler.
 
+## Diagnose und Datenqualität
+
+Zusätzlich zu den WLAN-Messwerten stellt die Integration Diagnose-Entitäten bereit:
+
+- **FRITZ!Box Verbindungsstatus:** zeigt an, ob die letzte Datenabfrage erfolgreich war.
+- **Letzte erfolgreiche Aktualisierung:** Zeitstempel der letzten vollständig erfolgreichen Aktualisierung.
+- **Ungültige Kanaleinträge:** zählt fehlerhafte oder nicht numerische Kanalangaben in der zuletzt empfangenen Antwort.
+
+Die normalen Messsensoren werden bei fehlgeschlagenen Aktualisierungen von Home Assistant als nicht verfügbar markiert. Der Diagnose-Verbindungsstatus und der Zeitstempel bleiben dagegen lesbar, damit ein Abrufproblem erkennbar ist. Ein einzelner fehlender Messwert wird nicht als Verbindungsfehler gewertet.
+
+Die Lovelace-Karte zeigt den zuletzt bekannten Verbindungsstatus ebenfalls am Routerkopf an. Bei einer fehlgeschlagenen Abfrage bleiben zuletzt empfangene Messdaten im Coordinator zwischengespeichert; sie dürfen daher nicht als frisch interpretiert werden.
+
 ## Eigene Lovelace-Karte
 
 Die Integration stellt die JavaScript-Datei der Karte unter folgender URL bereit:
