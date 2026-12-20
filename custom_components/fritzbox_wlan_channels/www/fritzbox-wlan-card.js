@@ -1,5 +1,5 @@
 /* FRITZ!Box WLAN custom Lovelace card - no third-party frontend dependencies. */
-const CARD_VERSION = "0.7.0";
+const CARD_VERSION = "0.8.0";
 
 class FritzboxWlanCard extends HTMLElement {
   constructor() {
@@ -119,7 +119,7 @@ class FritzboxWlanCard extends HTMLElement {
 
     const content = routers.length ? comparison + routers.map(router => `
       <section class="router">
-        <div class="router-head"><div><div class="router-title">${this._esc(router.host)}</div><div class="sub">FRITZ!Box / Mesh-Knoten</div></div><span class="dot"></span></div>
+        <div class="router-head"><div><div class="router-title">${this._esc(router.host)}</div><div class="sub">FRITZ!Box / Mesh-Knoten · ${router.bands["24ghz"]?.attributes?.connection_ok === false ? "Verbindung gestört" : "Letzter Abruf erfolgreich"}</div></div><span class="dot ${router.bands["24ghz"]?.attributes?.connection_ok === false ? "error" : ""}"></span></div>
         <div class="bands">${labels.map(([key, label]) => {
           const band = router.bands[key];
           return `<article class="band"><div class="band-head"><h3>${label}</h3>${band ? `<span class="pill">${this._esc(band.attributes.channel_width_mhz ? `${band.attributes.channel_width_mhz} MHz` : "Band erkannt")}</span>` : `<span class="pill muted">Nicht verfügbar</span>`}</div>${this._chart(band, label)}${this._airtimeChart(band)}</article>`;
@@ -135,7 +135,7 @@ class FritzboxWlanCard extends HTMLElement {
         .router{border:1px solid var(--divider-color);border-radius:12px;margin:0 0 16px;overflow:hidden}
         .router-head{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;background:var(--secondary-background-color)}
         .router-title{font-size:1.05rem;font-weight:600}.sub{font-size:.82rem;color:var(--secondary-text-color);margin-top:3px}
-        .dot{width:9px;height:9px;border-radius:50%;background:var(--success-color,#43a047)}
+        .dot{width:9px;height:9px;border-radius:50%;background:var(--success-color,#43a047)}.dot.error{background:var(--error-color,#db4437)}
         .bands{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:12px}
         .band{min-width:0;border:1px solid var(--divider-color);border-radius:10px;padding:12px}
         .band-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
