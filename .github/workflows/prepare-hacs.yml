@@ -1,45 +1,37 @@
-name: Prepare HACS integration
+name: Validate HACS integration
 
 on:
   push:
     paths:
       - 'fritzbox_wlan_channels.zip'
       - '.github/workflows/prepare-hacs.yml'
+      - 'custom_components/fritzbox_wlan_channels/**'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  prepare:
+  validate:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
-      - name: Extract integration into HACS directory
+        with:
+          ref: main
+      - name: Validate integration structure and manifest
         run: |
-          rm -rf custom_components/fritzbox_wlan_channels
-          mkdir -p custom_components
-          unzip -q -o fritzbox_wlan_channels.zip -d custom_components
-          rm -rf custom_components/fritzbox_wlan_channels/__pycache__
-          find custom_components/fritzbox_wlan_channels -type f -name '*.pyc' -delete
-          find custom_components/fritzbox_wlan_channels -type f -name '*.pyo' -delete
+          test -f custom_components/fritzbox_wlan_channels/manifest.json
+          test -f custom_components/fritzbox_wlan_channels/__init__.py
+          test -f custom_components/fritzbox_wlan_channels/sensor.py
           python - <<'PY'
           import json
           from pathlib import Path
-          p = Path('custom_components/fritzbox_wlan_channels/manifest.json')
-          data = json.loads(p.read_text())
-          data['documentation'] = 'https://github.com/mksp1996/FRITZ-Box-WLAN-Kanalbelegung'
-          data['issue_tracker'] = 'https://github.com/mksp1996/FRITZ-Box-WLAN-Kanalbelegung/issues'
-          data['codeowners'] = ['@mksp1996']
-          p.write_text(json.dumps(data, ensure_ascii=False, indent=2) + chr(10))
+
+          root = Path("custom_components/fritzbox_wlan_channels")
+          manifest = json.loads((root / "manifest.json").read_text())
+          assert manifest.get("domain") == "fritzbox_wlan_channels", manifest
+          assert manifest.get("version"), manifest
+          assert (root / "config_flow.py").is_file()
+          print(f"Validated {manifest['domain']} {manifest['version']}")
           PY
-      - name: Commit HACS structure
-        run: |
-          git config user.name github-actions[bot]
-          git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          git add custom_components/fritzbox_wlan_channels
-          if ! git diff --cached --quiet; then
-            git commit -m 'Prepare integration for HACS'
-            git push
-          fi
