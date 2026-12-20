@@ -11,7 +11,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers.update_coordinator import TimestampDataUpdateCoordinator, UpdateFailed
 
 from .client import FritzBoxApiError, FritzBoxClient
 from .const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME, DOMAIN
@@ -41,7 +41,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         except (aiohttp.ClientError, FritzBoxApiError) as err:
             raise UpdateFailed(f"Fehler beim Abrufen der FRITZ!Box-Kanaldaten: {err}") from err
 
-    coordinator = DataUpdateCoordinator(
+    coordinator = TimestampDataUpdateCoordinator(
         hass,
         logger=logging.getLogger(__name__),
         name=entry.title,
