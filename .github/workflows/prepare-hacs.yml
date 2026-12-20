@@ -35,3 +35,9 @@ jobs:
           assert (root / "config_flow.py").is_file()
           print(f"Validated {manifest['domain']} {manifest['version']}")
           PY
+      - name: Check Python syntax
+        run: |
+          python -m compileall -q custom_components/fritzbox_wlan_channels
+      - name: Check Lovelace card JavaScript syntax
+        run: |
+          node --check custom_components/fritzbox_wlan_channels/www/fritzbox-wlan-card.js
