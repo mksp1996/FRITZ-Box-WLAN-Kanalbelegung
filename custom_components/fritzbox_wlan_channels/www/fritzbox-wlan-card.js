@@ -119,7 +119,7 @@ class FritzboxWlanCard extends HTMLElement {
 
     const content = routers.length ? comparison + routers.map(router => `
       <section class="router">
-        <div class="router-head"><div><div class="router-title">${this._esc(router.host)}</div><div class="sub">FRITZ!Box / Mesh-Knoten · ${router.bands["24ghz"]?.attributes?.connection_ok === false ? "Verbindung gestört" : "Letzter Abruf erfolgreich"}</div></div><span class="dot ${router.bands["24ghz"]?.attributes?.connection_ok === false ? "error" : ""}"></span></div>
+        <div class="router-head"><div><div class="router-title">${this._esc(router.host)}</div><div class="sub">FRITZ!Box / Mesh-Knoten · ${Object.values(router.bands).some(band => band?.attributes?.connection_ok === false) ? "Verbindung gestört" : "Letzter Abruf erfolgreich"}</div></div><span class="dot ${router.bands["24ghz"]?.attributes?.connection_ok === false ? "error" : ""}"></span></div>
         <div class="bands">${labels.map(([key, label]) => {
           const band = router.bands[key];
           return `<article class="band"><div class="band-head"><h3>${label}</h3>${band ? `<span class="pill">${this._esc(band.attributes.channel_width_mhz ? `${band.attributes.channel_width_mhz} MHz` : "Band erkannt")}</span>` : `<span class="pill muted">Nicht verfügbar</span>`}</div>${this._chart(band, label)}${this._airtimeChart(band)}</article>`;
