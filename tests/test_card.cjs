@@ -156,3 +156,153 @@ test("filter change updates rendered list and unrelated HA state changes do not 
   card.hass = {states:{scan:{...scan,state:"unavailable"},channel}};
   assert.match(card.shadowRoot.innerHTML,/Scan-Daten nicht verfügbar/);
 });
+
+const tx = entity("80", {measurement:"tx"});
+const rx = entity("20", {measurement:"rx"});
+const historyKey=JSON.stringify(["fritz.box","24ghz"]);
+const hour=3600;
+const row=(lu,s)=>({lu,s:String(s)});
+
+test("history discovers exact entity IDs per router and band, even when unavailable", () => {
+  const card=new Card();
+  card.hass={states:{
+    "sensor.router_channel":channel,"sensor.router_tx":{...tx,state:"unavailable"},
+    "sensor.router_rx":rx,"sensor.router_index":index,
+    "sensor.other_tx":{...tx,attributes:{...tx.attributes,router_host:"http://other.box"}},
+    "sensor.other_band":{...tx,attributes:{...tx.attributes,frequency_band:"5 GHz"}}
+  }};
+  const routers=card._discoverRouters();
+  assert.deepEqual(card._historyIds(routers[0].bands["24ghz"]),{tx:"sensor.router_tx",rx:"sensor.router_rx",index:"sensor.router_index",channel:"sensor.router_channel"});
+  assert.deepEqual(card._historyIds(routers[0].bands["5ghz"]),{tx:"sensor.other_band"});
+  assert.deepEqual(card._historyIds(routers[1].bands["24ghz"]),{tx:"sensor.other_tx"});
+  assert.match(card.shadowRoot.innerHTML,/WLAN-Langzeitanalyse/);
+});
+
+test("history computes time-weighted means, peaks, and coverage with gaps", () => {
+  const card=new Card();
+  const result=card._historySeries([
+    row(hour,80),row(0,20),row(hour+hour/4,"unavailable"),row(2*hour,0),
+    row(3*hour,"unknown"),row(4*hour,100)
+  ],"tx",0,4*hour);
+  assert.equal(result.seconds,2.25*hour);
+  assert.equal(result.mean,40/2.25);
+  assert.equal(result.peak,80);
+  assert.deepEqual(result.buckets.map(b=>b.mean),[20,null,0,null]);
+});
+
+test("history clips starting state, respects missing initial state and preserves zero", () => {
+  const card=new Card();
+  assert.equal(card._historySeries([row(-hour,30)],"rx",0,hour).mean,30);
+  const missing=card._historySeries([row(hour*0.75,0)],"rx",0,hour);
+  assert.equal(missing.seconds,hour/4);
+  assert.equal(missing.mean,0);
+  assert.equal(missing.buckets[0].mean,null);
+  assert.equal(card._historySeries([row(0,101)],"index",0,hour).seconds,0);
+  assert.equal(card._historySeries([row(0,""),row(100,"NaN"),row(200,"unknown")],"tx",0,hour).mean,null);
+  assert.equal(card._historySeries([{s:"15"}],"tx",0,hour).seconds,0);
+  assert.equal(card._historySeries([row(0,50),row(0,40)],"tx",0,hour).mean,40);
+});
+
+test("channel changes count valid transitions only, never initial or unknown gaps", () => {
+  const card=new Card();
+  const result=card._historySeries([row(-100,1),row(0,6),row(100,11),row(150,11),row(200,"unavailable"),row(300,1),row(500,6),row(600,0),row(700,1)],"channel",0,1000);
+  assert.deepEqual(result.changes,[{time:100,from:6,to:11},{time:500,from:1,to:6}]);
+  assert.equal(result.seconds,800);
+});
+
+test("24h history queries compact state-only data on demand and renders a summary", async () => {
+  const card=new Card();
+  const calls=[];
+  card.hass={states:{"sensor.channel":channel,"sensor.tx":tx,"sensor.rx":rx,"sensor.index":index},config:{time_zone:"Europe/Berlin"},callWS:async msg=>{
+    calls.push(msg);
+    const start=Date.parse(msg.start_time)/1000;
+    return {"sensor.tx":[row(start,90)],"sensor.rx":[row(start,10)],"sensor.index":[row(start,75)],
+      "sensor.channel":[row(start,1),row(start+hour,6)]};
+  }};
+  assert.equal(calls.length,0);
+  await card._loadHistory(historyKey,24);
+  assert.equal(calls.length,1);
+  const msg=calls[0];
+  assert.equal(msg.type,"history/history_during_period");
+  assert.deepEqual(msg.entity_ids,["sensor.tx","sensor.rx","sensor.index","sensor.channel"]);
+  assert.equal(Date.parse(msg.end_time)-Date.parse(msg.start_time),86400000);
+  assert.equal(msg.include_start_time_state,true);
+  assert.equal(msg.minimal_response,true);
+  assert.equal(msg.no_attributes,true);
+  assert.match(card.shadowRoot.innerHTML,/Höchstes verfügbares Stundenmittel: <b>Senden 90\.0 %/);
+  assert.match(card.shadowRoot.innerHTML,/<b>1<\/b> dokumentierte Kanalwechsel/);
+  assert.match(card.shadowRoot.innerHTML,/Kanal 1 → 6/);
+  assert.match(card.shadowRoot.innerHTML,/history-line index/);
+});
+
+test("weekly query wins over a late daily response; switching does not request unrelated entities", async () => {
+  const card=new Card();
+  const pending=[];
+  card.hass={states:{"sensor.tx":tx,"sensor.channel":channel,"sensor.other":{...tx,attributes:{...tx.attributes,router_host:"other.box"}}},
+    callWS:msg=>new Promise(resolve=>pending.push({msg,resolve}))};
+  const daily=card._loadHistory(historyKey,24);
+  const duplicate=card._loadHistory(historyKey,24);
+  const weekly=card._loadHistory(historyKey,168);
+  await duplicate;
+  assert.equal(pending.length,2);
+  assert.equal(Date.parse(pending[1].msg.end_time)-Date.parse(pending[1].msg.start_time),7*86400000);
+  assert.deepEqual(pending[1].msg.entity_ids,["sensor.tx","sensor.channel"]);
+  pending[1].resolve({"sensor.tx":[row(Date.parse(pending[1].msg.start_time)/1000,25)]});
+  await weekly;
+  pending[0].resolve({"sensor.tx":[row(Date.parse(pending[0].msg.start_time)/1000,99)]});
+  await daily;
+  assert.match(card.shadowRoot.innerHTML,/Ø 25\.0 %/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML,/Ø 99\.0 %/);
+  assert.equal(card._history.get(historyKey).hours,168);
+});
+
+test("missing and failed recorder responses remain distinct, retry works", async () => {
+  const card=new Card();
+  card.hass={states:{"sensor.tx":tx},callWS:async()=>{throw Error("forbidden");}};
+  await card._loadHistory(historyKey,24);
+  assert.match(card.shadowRoot.innerHTML,/Verlauf konnte nicht geladen werden/);
+  card.hass={states:{"sensor.tx":tx},callWS:async()=>({})};
+  await card._loadHistory(historyKey,24);
+  assert.match(card.shadowRoot.innerHTML,/Keine aufgezeichneten gültigen Zustände/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML,/Ø 0\.0 %|<b>0<\/b> dokumentierte Kanalwechsel/);
+});
+
+test("saved history is not reused when the entity changes or connection is replaced", async () => {
+  const card=new Card();
+  const first={states:{"sensor.tx":tx},connection:{},callWS:async msg=>({"sensor.tx":[row(Date.parse(msg.start_time)/1000,42)]})};
+  card.hass=first;
+  await card._loadHistory(historyKey,24);
+  assert.match(card.shadowRoot.innerHTML,/Ø 42\.0 %/);
+  card.hass={...first,states:{"sensor.renamed_tx":tx}};
+  assert.doesNotMatch(card.shadowRoot.innerHTML,/Ø 42\.0 %/);
+  card.hass=first;
+  assert.match(card.shadowRoot.innerHTML,/Ø 42\.0 %/);
+  card.hass={...first,connection:{}};
+  assert.doesNotMatch(card.shadowRoot.innerHTML,/Ø 42\.0 %/);
+});
+
+test("busiest hours compare separate values and list different full hours only", () => {
+  const card=new Card();
+  card.hass={states:{},config:{time_zone:"Europe/Berlin"}};
+  const start=0,end=4*hour;
+  const series={
+    tx:card._historySeries([row(0,20),row(hour,85),row(2*hour,75),row(3*hour,"unknown")],"tx",start,end),
+    rx:card._historySeries([row(0,60),row(hour,95),row(2*hour,10),row(3*hour,"unknown")],"rx",start,end)
+  };
+  const html=card._historySummary({series,start,end});
+  assert.match(html,/Höchstes verfügbares Stundenmittel: <b>Empfangen 95\.0 %/);
+  assert.match(html,/Weiteres Stundenmaximum im Vergleich: <b>Senden 75\.0 %/);
+  assert.match(html,/Weiteres Stundenmaximum im Vergleich: <b>Empfangen 60\.0 %/);
+  assert.doesNotMatch(html,/Weiteres Stundenmaximum im Vergleich: <b>Senden 85\.0 %/);
+});
+
+test("period range uses real elapsed hours across DST and time labels distinguish repeated clocks", () => {
+  const card=new Card();
+  card.hass={states:{},config:{time_zone:"Europe/Berlin"}};
+  const first=Date.parse("2026-10-25T00:00:00Z")/1000;
+  const second=first+hour;
+  assert.equal(card._historyTime(first),card._historyTime(second));
+  assert.notEqual(card._historyTime(first,true,true),card._historyTime(second,true,true));
+  const result=card._historySeries([row(first,10),row(second,90)],"tx",first,second+hour);
+  assert.deepEqual(result.buckets.map(b=>b.mean),[10,90]);
+});

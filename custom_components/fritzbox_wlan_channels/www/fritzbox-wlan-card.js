@@ -1,5 +1,7 @@
 /* FRITZ!Box WLAN custom Lovelace card - no third-party frontend dependencies. */
-const CARD_VERSION = "0.11.0";
+const CARD_VERSION = "0.12.0";
+const HISTORY_HOUR = 3600;
+const HISTORY_METRICS = [["tx", "Senden", "%"], ["rx", "Empfangen", "%"], ["index", "Umgebungsindex", "Punkte"]];
 
 class FritzboxWlanCard extends HTMLElement {
   constructor() {
@@ -7,6 +9,12 @@ class FritzboxWlanCard extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._scanFilters = new Map();
     this._scanOpen = new Set();
+    this._history = new Map();
+    this.shadowRoot.addEventListener?.("click", event => {
+      const {historyKey, historyHours} = event.target?.dataset || {};
+      if (!historyKey || !["24", "168"].includes(historyHours)) return;
+      this._loadHistory(historyKey, Number(historyHours));
+    });
     this.shadowRoot.addEventListener?.("change", event => {
       const {scanKey, filter} = event.target?.dataset || {};
       if (!scanKey || !["channel","signal","sort"].includes(filter)) return;
@@ -27,12 +35,13 @@ class FritzboxWlanCard extends HTMLElement {
   }
 
   set hass(hass) {
-    const previous = this._hass?.states;
+    const previousHass = this._hass;
+    const previous = previousHass?.states;
     const next = hass?.states;
     this._hass = hass;
     // Ignore unrelated HA state updates so browsing the scan list stays smooth.
     const relevant = state => state?.attributes?.router_host && state.attributes.frequency_band;
-    if (previous && next) {
+    if (previous && next && previousHass.connection === hass.connection && previousHass.config?.time_zone === hass.config?.time_zone) {
       const changed = Object.entries(next).some(([id,state]) => (relevant(state) || relevant(previous[id])) && previous[id] !== state)
         || Object.entries(previous).some(([id,state])=>relevant(state) && !(id in next));
       if (!changed) return;
@@ -59,7 +68,12 @@ class FritzboxWlanCard extends HTMLElement {
       router.name = a.friendly_name || router.name;
       const band = router.bands[bandKey] ||= {};
       if (a.connection_ok === false) router.connectionError = true;
-      if (Array.isArray(a.channels)) Object.assign(band, { entityId, state, attributes: a });
+      if (Array.isArray(a.channels)) {
+        Object.assign(band, { entityId, state, attributes: a });
+        (band.historyIds ||= {}).channel = entityId;
+      }
+      if (["tx", "rx"].includes(a.measurement)) (band.historyIds ||= {})[a.measurement] = entityId;
+      if (a.analysis_metric === "current_index") (band.historyIds ||= {}).index = entityId;
       if (Array.isArray(a.airtime_samples)) band.airtime = { entityId, state, attributes: a };
       if (["recommended_channel", "current_index", "airtime_warning", "tx_average", "rx_average", "tx_peak", "rx_peak", "scan_count", "strongest_signal_dbm"].includes(a.analysis_metric)) {
         (band.analysis ||= {})[a.analysis_metric] = state;
@@ -270,6 +284,198 @@ class FritzboxWlanCard extends HTMLElement {
     </details>`;
   }
 
+  // Recorder state durations, not independent radio measurements.
+  _historyValue(value, kind) {
+    if (typeof value !== "number" && (typeof value !== "string" || !/^\d+(?:\.\d+)?$/.test(value.trim()))) return null;
+    const number = Number(value);
+    if (!Number.isFinite(number)) return null;
+    return kind === "channel"
+      ? Number.isInteger(number) && number >= 1 && number <= 233 ? number : null
+      : number >= 0 && number <= 100 ? number : null;
+  }
+
+  _historySeries(rows, kind, start, end) {
+    const empty = {buckets:[], seconds:0, mean:null, peak:null, changes:[]};
+    if (!Array.isArray(rows) || !rows.length || !Number.isFinite(start) || !Number.isFinite(end) || end <= start) return empty;
+    // Compressed history websocket format: state s, Unix seconds lu.
+    // Reject malformed timestamps instead of bridging an unplaceable gap.
+    const states = rows.map(row => ({
+      time: typeof row?.lu === "number" ? row.lu : NaN,
+      value: this._historyValue(row?.s, kind)
+    }));
+    if (states.some(row => !Number.isFinite(row.time))) return empty;
+    states.sort((a,b) => a.time-b.time);
+    const ordered = [];
+    for (const row of states) {
+      if (row.time >= end) break;
+      if (ordered.length && ordered[ordered.length-1].time === row.time) ordered[ordered.length-1] = row;
+      else ordered.push(row);
+    }
+    const buckets = [];
+    if (kind !== "channel") {
+      for (let hour = Math.floor(start/HISTORY_HOUR)*HISTORY_HOUR; hour < end; hour += HISTORY_HOUR) {
+        buckets.push({start:Math.max(hour,start),end:Math.min(hour+HISTORY_HOUR,end),seconds:0,total:0,mean:null});
+      }
+    }
+    let seconds=0, total=0, peak=null;
+    const changes=[];
+    let before=null, bucketIndex=0;
+    for (let i=0; i<ordered.length; i++) {
+      const {time,value} = ordered[i];
+      const from=Math.max(start,time), to=Math.min(end,ordered[i+1]?.time ?? end);
+      if (kind === "channel" && time > start && before !== null && value !== null && before !== value) {
+        changes.push({time,from:before,to:value});
+      }
+      before=value; // unknown/unavailable break channel-change continuity
+      if (to <= from || value === null) continue;
+      const duration=to-from;
+      seconds+=duration;
+      total+=value*duration;
+      peak=peak===null ? value : Math.max(peak,value);
+      while (bucketIndex < buckets.length && buckets[bucketIndex].end <= from) bucketIndex++;
+      for (let j=bucketIndex; j<buckets.length && buckets[j].start < to; j++) {
+        const bucket=buckets[j], overlap=Math.min(to,bucket.end)-Math.max(from,bucket.start);
+        if (overlap>0) {
+          bucket.seconds+=overlap; bucket.total+=value*overlap;
+        }
+      }
+    }
+    for (const bucket of buckets) {
+      // Show a mean only if at least half the bin's time has a valid state.
+      if (bucket.seconds >= (bucket.end-bucket.start)/2) bucket.mean=bucket.total/bucket.seconds;
+    }
+    return {buckets,seconds,mean:seconds ? total/seconds : null,peak,changes};
+  }
+
+  _historyIds(band) {
+    const ids=band?.historyIds || {};
+    return Object.fromEntries(["tx","rx","index","channel"].filter(kind=>typeof ids[kind]==="string").map(kind=>[kind,ids[kind]]));
+  }
+
+  async _loadHistory(key, hours) {
+    if (![24,168].includes(hours)) return;
+    const routerBand=this._discoverRouters().flatMap(router=>Object.entries(router.bands).map(([bandKey,band])=>[JSON.stringify([router.host,bandKey]),band])).find(([k])=>k===key)?.[1];
+    const ids=this._historyIds(routerBand);
+    if (!Object.keys(ids).length) return;
+    const signature=JSON.stringify(ids);
+    const source=this._hass?.connection;
+    const previous=this._history.get(key);
+    if (previous?.loading && previous.hours===hours && previous.signature===signature && previous.source===source) return;
+    const entry={hours,signature,source,loading:true};
+    this._history.set(key,entry);
+    this._render();
+    const end=Date.now()/1000, start=end-hours*HISTORY_HOUR;
+    try {
+      if (typeof this._hass?.callWS!=="function") throw new Error("History API unavailable");
+      const data=await this._hass.callWS({
+        type:"history/history_during_period",
+        start_time:new Date(start*1000).toISOString(),
+        end_time:new Date(end*1000).toISOString(),
+        entity_ids:[...new Set(Object.values(ids))],
+        include_start_time_state:true,
+        significant_changes_only:true,
+        minimal_response:true,
+        no_attributes:true
+      });
+      if (this._history.get(key)!==entry) return; // a newer period/query wins
+      if (!data || typeof data!=="object" || Array.isArray(data)) throw new Error("Unexpected history response");
+      entry.series=Object.fromEntries(Object.entries(ids).map(([kind,id])=>[kind,this._historySeries(Object.hasOwn(data,id)?data[id]:null,kind,start,end)]));
+      entry.start=start; entry.end=end;
+    } catch {
+      if (this._history.get(key)!==entry) return;
+      entry.error=true;
+    } finally {
+      if (this._history.get(key)===entry) {
+        entry.loading=false;
+        this._render();
+      }
+    }
+  }
+
+  _historyTime(seconds, withDate=true, withOffset=false) {
+    const zone=this._hass?.config?.time_zone;
+    if (!this._historyFormatters || this._historyFormatters.zone!==zone) this._historyFormatters={zone,formats:new Map()};
+    const key=JSON.stringify([withDate,withOffset]);
+    let formatter=this._historyFormatters.formats.get(key);
+    if (!formatter) {
+      const options={hour:"2-digit",minute:"2-digit",hourCycle:"h23",...(withDate?{day:"2-digit",month:"2-digit"}:{}),...(withOffset?{timeZoneName:"shortOffset"}:{})};
+      try { formatter=new Intl.DateTimeFormat("de-DE",{...options,timeZone:zone}); }
+      catch { formatter=new Intl.DateTimeFormat("de-DE",options); }
+      this._historyFormatters.formats.set(key,formatter);
+    }
+    return formatter.format(seconds*1000);
+  }
+
+  _historyChart(metrics, start, end, unit) {
+    if (!metrics.some(({series})=>series?.buckets.some(b=>b.mean!==null))) return '<div class="scan-note">Keine ausreichend belegten Stundenabschnitte.</div>';
+    const w=620,h=155,l=45,r=16,t=12,b=34,pw=w-l-r,ph=h-t-b;
+    const x=time=>l+(time-start)/(end-start)*pw;
+    const y=value=>t+(1-value/100)*ph;
+    const grid=[0,25,50,75,100].map(v=>`<line x1="${l}" y1="${y(v)}" x2="${w-r}" y2="${y(v)}" class="grid"/><text x="${l-7}" y="${y(v)+4}" class="tick" text-anchor="end">${v}${unit==="%"?"%":""}</text>`).join("");
+    const ticks=Array.from({length:5},(_,i)=>{
+      const time=start+(end-start)*i/4;
+      return `<text x="${x(time)}" y="${h-10}" class="tick" text-anchor="${i===0?"start":i===4?"end":"middle"}">${this._esc(this._historyTime(time,end-start>24*HISTORY_HOUR))}</text>`;
+    }).join("");
+    const paths=metrics.map(({kind,label,series})=>(series?.buckets||[]).filter(bucket=>bucket.mean!==null).map(bucket=>
+      `<line x1="${x(bucket.start).toFixed(2)}" x2="${x(bucket.end).toFixed(2)}" y1="${y(bucket.mean).toFixed(2)}" y2="${y(bucket.mean).toFixed(2)}" class="history-line ${kind}"><title>${label}: Ø ${bucket.mean.toFixed(1)} ${unit} · ${this._esc(this._historyTime(bucket.start))}–${this._esc(this._historyTime(bucket.end))} · ${Math.round(bucket.seconds/(bucket.end-bucket.start)*100)} % gültige Zustandsdauer</title></line>`).join("")).join("");
+    return `<div class="chart-wrap history-chart"><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Stundenmittel ${this._esc(metrics.map(m=>m.label).join(" und "))}">${grid}${paths}${ticks}</svg></div>
+      <div class="legend">${metrics.map(({kind,label})=>`<span><i class="key ${kind}key"></i>${label}</span>`).join("")}</div>`;
+  }
+
+  _historySummary(entry) {
+    const {series,start,end}=entry;
+    const percentage=seconds=>Math.round(seconds/(end-start)*100);
+    const stats=HISTORY_METRICS.map(([kind,label,unit])=>{
+      const s=series[kind];
+      if (!s?.seconds) return `<div><b>${label}</b> · Keine Verlaufsdaten</div>`;
+      return `<div><b>${label}</b> · Ø ${s.mean.toFixed(1)} ${unit} · Spitze ${s.peak.toFixed(1)} ${unit} · ${percentage(s.seconds)} % gültige Zustandsdauer</div>`;
+    }).join("");
+    const candidates=["tx","rx"].flatMap(kind=>(series[kind]?.buckets||[]).filter(b=>b.end-b.start===HISTORY_HOUR&&b.mean!==null).map(b=>({...b,kind})));
+    candidates.sort((a,b)=>b.mean-a.mean || a.start-b.start || a.kind.localeCompare(b.kind));
+    const seenHours=new Set();
+    const busiest=candidates.filter(b=>{
+      if (seenHours.has(b.start)) return false;
+      seenHours.add(b.start);
+      return true;
+    }).slice(0,3);
+    const high=busiest.length ? busiest.map((b,i)=>`<div>${i===0?"Höchstes verfügbares Stundenmittel: ":"Weiteres Stundenmaximum im Vergleich: "}<b>${b.kind==="tx"?"Senden":"Empfangen"} ${b.mean.toFixed(1)} %</b> · ${this._esc(this._historyTime(b.start,true,true))}–${this._esc(this._historyTime(b.end,true,true))}</div>`).join("") : "Kein vollständiger Stundenabschnitt mit ausreichender Zustandsdauer für den Vergleich.";
+    const channel=series.channel;
+    const changes=channel?.seconds ? `<div><b>${channel.changes.length}</b> dokumentierte Kanalwechsel · ${percentage(channel.seconds)} % gültige Zustandsdauer</div>` : "<div>Keine Kanal-Verlaufsdaten</div>";
+    const recent=channel?.changes.slice(-10).reverse()||[];
+    return `<div class="history-summary"><b>Zusammenfassung</b>${stats}<div>${high}</div>${changes}</div>
+      ${recent.length? `<div class="history-changes"><b>Letzte Kanalwechsel (bis zu 10)</b>${recent.map(change=>`<div>${this._esc(this._historyTime(change.time,true,true))} · Kanal ${change.from} → ${change.to}</div>`).join("")}</div>`:""}`;
+  }
+
+  _historyPanel(band,host,bandKey) {
+    const ids=this._historyIds(band);
+    if (!Object.keys(ids).length) return "";
+    const key=JSON.stringify([host,bandKey]), escapedKey=this._esc(key);
+    let entry=this._history.get(key);
+    if (entry?.signature!==JSON.stringify(ids) || entry?.source!==this._hass?.connection) entry=null;
+    const controls=[24,168].map(hours=>`<button type="button" data-history-key="${escapedKey}" data-history-hours="${hours}" aria-pressed="${entry?.hours===hours}" ${entry?.loading&&entry.hours===hours?"disabled":""}>${hours===24?"24 Stunden":"7 Tage"}</button>`).join("");
+    let body='<div class="scan-note">Zeitraum wählen, um den gespeicherten Verlauf abzurufen.</div>';
+    if (entry?.loading) body='<div class="scan-note" role="status">Verlauf wird geladen …</div>';
+    else if (entry?.error) body='<div class="scan-note" role="status">Verlauf konnte nicht geladen werden. Prüfe History/Recorder und Zugriffsrechte; erneut Zeitraum wählen.</div>';
+    else if (entry?.series) {
+      const {series,start,end}=entry;
+      const zone=this._hass?.config?.time_zone;
+      if (entry.renderedBody && entry.renderedZone===zone) body=entry.renderedBody;
+      else {
+        body=`<div class="scan-note">${this._esc(this._historyTime(start))} – ${this._esc(this._historyTime(end))} · Erneut wählen zum Aktualisieren.</div>
+        ${Object.values(series).some(s=>s.seconds)?"":'<div class="scan-note">Keine aufgezeichneten gültigen Zustände im Zeitraum. Recorder-Aufbewahrung und Entitätsfilter prüfen.</div>'}
+        <h4>AVM-Einzelwerte · Stundenmittel</h4>
+        ${this._historyChart(HISTORY_METRICS.slice(0,2).map(([kind,label])=>({kind,label,series:series[kind]})),start,end,"%")}
+        <h4>Umgebungsindex · Stundenmittel (Punkte)</h4>
+        ${this._historyChart([{kind:"index",label:"Netzdichte-Index",series:series.index}],start,end,"Punkte")}
+        ${this._historySummary(entry)}
+        <div class="scan-note">Zeitgewichtete Recorder-Zustände, keine lückenlose Funkmessung. Unbekannte Zustände und nicht belegte Zeiten bleiben Lücken; Stundenmittel ab 50 % gültiger Zustandsdauer. Nicht aufgezeichnete Ausfälle sind nicht erkennbar. Der Index bewertet nur gemeldete Netzdichte, nicht die WLAN-Qualität.</div>`;
+        entry.renderedBody=body;
+        entry.renderedZone=zone;
+      }
+    }
+    return `<section class="history-panel"><h4>WLAN-Langzeitanalyse</h4><div class="history-buttons">${controls}</div>${body}</section>`;
+  }
+
   _render() {
     if (!this.shadowRoot || !this._hass) return;
     // Keep details and filter focus stable across HA state updates.
@@ -309,7 +515,7 @@ class FritzboxWlanCard extends HTMLElement {
         <div class="router-head"><div><div class="router-title">${this._esc(router.host)}</div><div class="sub">FRITZ!Box / Mesh-Knoten · ${router.connectionError ? "Verbindung gestört" : Object.values(router.bands).some(band => this._usable(band.state)) ? "Letzter Abruf erfolgreich" : "Keine aktuellen Kanaldaten"}</div></div><span class="dot ${router.connectionError ? "error" : Object.values(router.bands).some(band => this._usable(band.state)) ? "" : "unknown"}"></span></div>
         <div class="bands">${labels.map(([key, label]) => {
           const band = router.bands[key];
-          return `<article class="band"><div class="band-head"><h3>${label}</h3>${this._usable(band?.state) ? `<span class="pill">${this._esc(band.attributes.channel_width_mhz ? `${band.attributes.channel_width_mhz} MHz` : "Band erkannt")}</span>` : `<span class="pill muted">Nicht verfügbar</span>`}</div>${this._analysis(band)}${this._chart(band, label)}${this._airtimeChart(band)}${this._environment(band, router.host, key)}</article>`;
+          return `<article class="band"><div class="band-head"><h3>${label}</h3>${this._usable(band?.state) ? `<span class="pill">${this._esc(band.attributes.channel_width_mhz ? `${band.attributes.channel_width_mhz} MHz` : "Band erkannt")}</span>` : `<span class="pill muted">Nicht verfügbar</span>`}</div>${this._analysis(band)}${this._chart(band, label)}${this._airtimeChart(band)}${this._environment(band, router.host, key)}${this._historyPanel(band, router.host, key)}</article>`;
         }).join("")}</div>
       </section>`).join("") : `<div class="empty global">Noch keine FRITZ!Box-Kanaldaten gefunden. Prüfe, ob die Integration geladen ist und die Kanal-Sensoren Attribute wie <code>router_host</code> und <code>channels</code> besitzen.</div>`;
 
@@ -348,12 +554,25 @@ class FritzboxWlanCard extends HTMLElement {
         .swatch{display:inline-block;width:10px;height:7px;margin-right:4px;border-radius:2px}.overlap-same{background:var(--info-color,#42a5f5)}.overlap-near{background:var(--warning-color,#ffb300)}
         .overlap-row{display:grid;grid-template-columns:25px minmax(0,1fr) 45px;align-items:center;gap:6px;font-size:.7rem;padding:3px 0;font-variant-numeric:tabular-nums}
         .overlap-current{font-weight:700;color:var(--primary-text-color)}.overlap-track{display:flex;height:8px;background:var(--divider-color);border-radius:2px;overflow:hidden}.overlap-track i{height:100%;flex:none}
+        .history-panel{border:1px solid var(--divider-color);border-radius:8px;margin-top:12px;padding:8px;font-size:.78rem}
+        .history-panel h4{font-size:.82rem;margin:6px 0 8px}.history-panel h4:not(:first-child){margin-top:12px}
+        .history-buttons{display:flex;flex-wrap:wrap;gap:6px}.history-buttons button{font:inherit;cursor:pointer;padding:7px 10px;border:1px solid var(--divider-color);border-radius:6px;color:var(--primary-text-color);background:var(--card-background-color)}.history-buttons button[aria-pressed=true]{border-color:var(--primary-color);font-weight:600;background:var(--secondary-background-color)}.history-buttons button:disabled{opacity:.6;cursor:wait}
+        .history-summary,.history-changes{display:grid;gap:5px;margin-top:10px;padding:8px;border-radius:6px;background:var(--secondary-background-color);font-size:.73rem;line-height:1.45;overflow-wrap:anywhere}
+        .history-chart{overflow-x:auto}.history-chart svg{min-width:340px}
+        .history-line{stroke-width:3;stroke-linecap:butt}.history-line.tx{stroke:var(--success-color,#43a047)}.history-line.rx{stroke:var(--info-color,#42a5f5)}.history-line.index{stroke:var(--primary-color,#9c6ade)}.indexkey{background:var(--primary-color,#9c6ade)}
         @media(max-width:600px){ha-card{padding:12px}.bands,.comparison-bands{grid-template-columns:1fr}.bands{padding:8px}.stats{gap:6px 12px}}
       </style>
       <ha-card><div class="main-title">${this._esc(this._config.title)}</div>${content}</ha-card>`;
     for (const wrap of this.shadowRoot.querySelectorAll?.("div.scan-table-wrap[data-scan-key]") || []) {
       const position = scroll.get(wrap.dataset.scanKey);
       if (position) [wrap.scrollTop, wrap.scrollLeft] = position;
+    }
+    if (focus?.historyKey && focus?.historyHours) {
+      for (const button of this.shadowRoot.querySelectorAll?.("button[data-history-key]") || []) {
+        if (button.dataset.historyKey===focus.historyKey && button.dataset.historyHours===focus.historyHours && !button.disabled) {
+          button.focus({preventScroll:true}); break;
+        }
+      }
     }
     if (focus?.scanKey && focus?.filter) {
       for (const select of this.shadowRoot.querySelectorAll?.("select[data-scan-key]") || []) {

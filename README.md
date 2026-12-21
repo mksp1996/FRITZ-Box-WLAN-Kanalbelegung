@@ -14,6 +14,7 @@ Home-Assistant-Integration zur Anzeige der WLAN-Kanalbelegung und Funkumgebung e
 - Kanalempfehlung je Frequenzband auf Basis mehrerer Abrufe, Umgebungsindex (0–100 Punkte) und Hinweis auf anhaltend hohe AVM-Einzelwerte.
 - Filterbare WLAN-Umgebungsliste pro Router und Frequenzband, getrennte Signalwertskalen, 2,4-GHz-Referenzmodell für mögliche Kanalüberlappungen und erweiterter Mesh-Vergleich.
 - Einstellbare WLAN-Überwachung pro Router einschließlich Abfrageintervall, Warnschwelle, Messfenster, getrennten TX-/RX-Durchschnitts- und Spitzenwerten sowie optionalen Home-Assistant-Benachrichtigungen.
+- WLAN-Langzeitanalyse je Router und Frequenzband über 24 Stunden oder sieben Tage: historische TX-/RX- und Umgebungsindex-Stundenmittel, Spitzenwerte, dokumentierte Kanalwechsel und automatische Zusammenfassung auf Grundlage der vorhandenen Recorder-Historie.
 - Eigene Lovelace-Karte mit Kanaldiagrammen, Messkurven und Vergleich der eingerichteten FRITZ!Box-/Mesh-Knoten; die Spalten passen sich der verfügbaren Kartenbreite an.
 - Lokale Abfrage im Heimnetz; keine externe Cloud-Verbindung ist für den Datenabruf vorgesehen.
 
@@ -200,6 +201,19 @@ Wenn aktiviert, wird für jeden Router und jedes Frequenzband einmal pro Warnpha
 
 Der Auslastungshinweis behält seine bisherige Entitäts-ID. Seit v0.10.0 setzt er standardmäßig mehrere hohe Abrufe voraus; um das Verhalten von v0.9.0 wiederherzustellen, stelle die erforderliche Abrufzahl auf 1. Kanalempfehlungen benötigen immer drei geeignete Abrufe.
 
+## WLAN-Langzeitanalyse (ab v0.12.0)
+
+Wähle in der Lovelace-Karte beim gewünschten Router und Frequenzband unter **WLAN-Langzeitanalyse** die Schaltfläche **24 Stunden** oder **7 Tage**. Erst dann fragt die Karte den Home-Assistant-Verlauf der vorhandenen TX-, RX-, Umgebungsindex- und Kanal-Sensoren ab. Erneutes Auswählen aktualisiert die Ansicht. Keine neue Datenbank, keine externen Dienste, keine zusätzlichen Routerabfragen und keine neuen Sensoren sind erforderlich.
+
+- Die beiden Diagramme zeigen getrennte, zeitgewichtete Stundenmittel der AVM-Einzelwerte TX und RX sowie des heuristischen Umgebungsindex (0–100 Punkte). Sie stellen keine kombinierte Kanalbelegung und keine gemessene Verbindungsqualität dar.
+- Die Zusammenfassung zeigt je Messreihe den Durchschnitt, den höchsten gespeicherten gültigen Zustand und den Anteil des Zeitraums mit gültigem Recorder-Zustand. Bis zu drei unterschiedliche Stunden mit den höchsten verfügbaren TX- oder RX-Stundenmitteln werden mit Zeitangabe angezeigt (nur volle Stundenabschnitte mit mindestens 50 % gültiger Zustandsdauer).
+- Kanalwechsel werden zwischen aufeinanderfolgenden gültigen, unterschiedlichen Kanalzuständen gezählt. Der Anfangszustand wird nicht als Wechsel gezählt; nach einem unbekannten oder nicht verfügbaren Zustand wird kein Wechsel über die Lücke hinweg angenommen. Die letzten zehn dokumentierten Wechsel erscheinen mit Zeit und Kanalnummer.
+- Zeitfenster sind rollierende 24 bzw. 168 Stunden; Stundenabschnitte orientieren sich an UTC, Zeitangaben an der Home-Assistant-Zeitzone (Browser-Zeitzone als Ersatz). Das verhindert doppelte oder fehlende Stundenabschnitte bei Sommerzeitwechseln. Teilstunden an den Rändern können angezeigt werden, zählen aber nicht zum Vergleich des höchsten vollen Stundenmittels.
+
+Voraussetzung ist die aktivierte Home-Assistant-Integration **History** samt **Recorder**, ausreichende Aufbewahrungszeit und die Aufzeichnung der betreffenden Entitäten. Die Karte nutzt die komprimierte History-WebSocket-Schnittstelle mit ausschließlich diesen Entitäts-IDs und ohne Attribute. Sie kann bereits vorhandene Verlaufsdaten nutzen. Ohne verfügbare Historie, nach der Datenbereinigung oder bei ausgeschlossenen Entitäten können einzelne Reihen oder Zeitabschnitte fehlen. Ein Historienfehler beeinträchtigt die übrigen Live-Funktionen nicht.
+
+Die Auswertung betrachtet den jeweils gespeicherten Zustandswert bis zur nächsten Zustandsänderung. Unbekannte bzw. nicht verfügbare Zustände und Zeit vor dem ersten verfügbaren Zustand werden nicht als null gewertet; Diagrammabschnitte benötigen mindestens 50 % gültige Zustandsdauer. Fehlende Aufzeichnungen ohne entsprechenden Zustandswechsel (etwa bei einem Recorder-Ausfall) können nicht zuverlässig erkannt werden. Die Zustandsdauer bedeutet daher **keine lückenlose Messabdeckung**. Die Analyse nutzt die gespeicherte Rohhistorie für maximal sieben Tage, nicht die unbegrenzt aufbewahrten Home-Assistant-Langzeitstatistiken. Das bisherige Sensorverhalten und die Routereinstellungen bleiben unverändert.
+
 ## Fehlerbehebung
 
 ### Anmeldung schlägt fehl
@@ -239,7 +253,7 @@ python -m unittest discover -s tests -v
 node --test tests/test_card.cjs
 ```
 
-Der JavaScript-Test prüft die Karte mit simulierten Zuständen (kein Browser-/Home-Assistant-Systemtest). Beide Tests sowie Syntax- und Strukturprüfungen laufen im GitHub-Actions-Workflow. Ein Praxistest der Scan-Feldzuordnung, des Optionsdialogs, der Benachrichtigungen und der Messwerte an echter FRITZ!Box-Hardware mit Home Assistant bleibt erforderlich. Die Tests simulieren Abrufe, Benachrichtigungsaktionen und Sensorzustände und benötigen keine Home-Assistant-Installation.
+Der JavaScript-Test prüft die Karte mit simulierten Zuständen und History-WebSocket-Antworten (kein Browser-/Home-Assistant-Systemtest). Beide Tests sowie Syntax- und Strukturprüfungen laufen im GitHub-Actions-Workflow. Ein Praxistest der Scan-Feldzuordnung, des Optionsdialogs, der Benachrichtigungen und der Messwerte an echter FRITZ!Box-Hardware mit Home Assistant bleibt erforderlich. Die Tests simulieren Abrufe, Benachrichtigungsaktionen und Sensorzustände und benötigen keine Home-Assistant-Installation.
 
 ## Entwicklung und Fehler melden
 
