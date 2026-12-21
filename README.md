@@ -11,7 +11,8 @@ Home-Assistant-Integration zur Anzeige der WLAN-Kanalbelegung und Funkumgebung e
 - Anzahl erkannter fremder WLAN-Netze pro Frequenzband.
 - Sensoren zur Anzahl erkannter Netze je WLAN-Kanal, die bei neu gemeldeten Kanälen automatisch ergänzt werden.
 - Auslesen der von FRITZ!OS gelieferten Airtime-Messreihen.
-- Eigene Lovelace-Karte mit Kanaldiagrammen, Messkurven und Vergleich der eingerichteten FRITZ!Box-/Mesh-Knoten.
+- Kanalempfehlung je Frequenzband, Umgebungsindex (0–100 Punkte) und Hinweis auf hohe AVM-Einzelwerte.
+- Eigene Lovelace-Karte mit Kanaldiagrammen, Messkurven und Vergleich der eingerichteten FRITZ!Box-/Mesh-Knoten; die Spalten passen sich der verfügbaren Kartenbreite an.
 - Lokale Abfrage im Heimnetz; keine externe Cloud-Verbindung ist für den Datenabruf vorgesehen.
 
 ## Voraussetzungen
@@ -61,12 +62,25 @@ Für jedes vom Router unterstützte Frequenzband werden folgende Sensorarten ang
 | WLAN Funkauslastung Senden | Separater TX-Messwert in Prozent, mit Verlauf |
 | WLAN Funkauslastung Empfangen | Separater RX-Messwert in Prozent, mit Verlauf |
 | Kanal-Netze | Anzahl der von AVM auf diesem einzelnen Kanal erkannten Access Points |
+| WLAN Kanalempfehlung | Kandidat aus der gemeldeten Kanalliste (nur Empfehlung) |
+| WLAN Umgebungsindex | Netzwerkdichte des aktuellen Kanals als heuristischer Wert von 0 bis 100 Punkten, mit Langzeitstatistik |
+| WLAN Auslastungshinweis | `Erhöht`, wenn der letzte gültige TX- oder RX-Einzelwert mindestens 80 % beträgt, sonst `Unter Schwelle` |
 
 Zusätzliche Attribute enthalten – sofern von FRITZ!OS geliefert – unter anderem Kanalinformationen, erkannte Netzwerke, DFS-/Blockierungsinformationen, Messzeitpunkte sowie getrennte Sende- und Empfangswerte.
 
 Die Kanal-Netze-Sensoren werden dynamisch erweitert: Meldet die FRITZ!Box nach einem erneuten Scan oder einer Konfigurationsänderung einen bisher nicht vorhandenen Kanal, legt die Integration dafür automatisch einen neuen Sensor an. Bereits angelegte Kanalsensoren werden bei vorübergehend fehlenden Kanälen nicht gelöscht; so bleiben ihre bisherigen Verlaufsdaten erhalten. Der Fremdnetz-Zähler wird bei jeder Aktualisierung aus der aktuellen Scanliste berechnet und benötigt keine einzelnen Sensoren pro erkanntem WLAN.
 
 Nicht jedes Routermodell liefert Daten für alle Frequenzbänder oder Messwerte. Fehlende Werte können daher als **Nicht verfügbar** erscheinen und bedeuten nicht automatisch einen Fehler.
+
+## WLAN-Analyse und Kanalempfehlung (ab v0.9.0)
+
+Pro Router und Frequenzband gibt es drei zusätzliche Sensoren. Die Karte zeigt die Ergebnisse oberhalb der bisherigen Diagramme an.
+
+- **Kanalempfehlung:** berücksichtigt ausschließlich Kanäle, die FRITZ!OS meldet, für die eine gültige Netzanzahl vorliegt und die ausdrücklich nicht als blockiert gemeldet sind (`blocked: false`). Gemeldete Störungen (`interference: true`) schließen einen Kandidaten aus. Ein explizit störungsfreier Kanal wird gegenüber einem Kanal mit unbekanntem Störungsstatus bevorzugt. Anschließend entscheidet die niedrigere Netzanzahl. Bei Gleichstand wird der aktuelle Kanal bevorzugt; ansonsten erhält ein ausdrücklich nicht als DFS gekennzeichneter Kanal Vorrang, danach die kleinere Kanalnummer. DFS- und unbekannte Störungsinformationen werden angezeigt. Fehlen geeignete Daten, bleibt die Empfehlung unbekannt.
+- **Umgebungsindex:** berechnet aus der für den aktuellen Kanal gemeldeten Netzanzahl `n` nach `100 / (1 + n / 5)`. Bei null Netzen ergibt das 100 Punkte, bei fünf 50 Punkte, bei 15 25 Punkte. Der Skalierungsfaktor 5 ist eine bewusst gewählte Heuristik und keine physikalische Messgröße. Ein niedriger Wert zeigt viele gemeldete Netze an, nicht nachgewiesene Überlastung. Fehlt die Netzanzahl des aktuellen Kanals, wird kein Index ausgegeben.
+- **Auslastungshinweis:** nutzt den letzten gültigen AVM-TX- oder RX-Einzelwert. Ab 80 % zeigt er `Erhöht` an. Das ist eine feste, vorläufige Warnschwelle, keine Messung der gesamten Kanalauslastung. Ohne gültige Messwerte ist der Zustand unbekannt. Für Benachrichtigungen kann in Home Assistant eine eigene Automation mit dem Zustandswechsel dieses Sensors zu `Erhöht` eingerichtet werden; die Integration versendet selbst keine Benachrichtigungen.
+
+**Wichtig:** Die Bewertung verwendet die gemeldeten Netzanzahlen unverändert. Sie modelliert weder überlappende Nachbarkanäle noch gebündelte 40/80/160/320-MHz-Kanalbreiten, Signalstärke, Durchsatz oder regionale Kanalzulässigkeit. Die genaue Bedeutung der AVM-Felder und der getrennten Airtime-Kurven hängt vom FRITZ!OS-Modell bzw. der Firmware ab und ist nicht vollständig verifiziert. Die Empfehlung ist eine Orientierung, kein Nachweis für eine bessere Verbindung. Prüfe den Kanal und die Kanalbreite in der FRITZ!Box-Oberfläche. Die Integration verändert **keine** Router- oder WLAN-Einstellungen.
 
 ## Diagnose und Datenqualität
 
@@ -107,7 +121,7 @@ type: custom:fritzbox-wlan-card
 title: FRITZ!Box WLAN-Kanalbelegung
 ```
 
-Die Karte erkennt die Router anhand der Attribute der Integration-Sensoren automatisch. Sie zeigt die verfügbaren Frequenzbänder, Kanalbelegung, Kanalbreite, Fremdnetze und – sofern vorhanden – Airtime-Messwerte.
+Die Karte erkennt die Router anhand der Attribute der Integration-Sensoren automatisch. Sie zeigt die verfügbaren Frequenzbänder, Kanalbelegung, Kanalbreite, Fremdnetze und – sofern vorhanden – Airtime-Messwerte. Ab v0.9.0 zeigt sie zusätzlich die Kanalempfehlung, den Umgebungsindex und den Auslastungshinweis an. Bei einem schmalen Dashboard passen sich die Spalten an die Kartenbreite an. Nach dem Update kann ein Neuladen des Browsers erforderlich sein.
 
 ## Verlaufsdiagramme
 
@@ -134,6 +148,8 @@ Du kannst die gleiche Karte für 5 GHz und 6 GHz anlegen. In der UI-Kartenbearbe
 ### Langzeitverlauf
 
 Die Verlaufsdiagramm-Karte verwendet die von Home Assistant aufgezeichneten Zustände. Für längere Zeiträume (Wochen/Monate) müssen die Sensoren Langzeitstatistiken unterstützen und die Recorder-/Statistikdatenbank muss aktiv sein. Die neuen TX-/RX-Sensoren sind als Messwerte (`measurement`) klassifiziert. Prüfe nach dem Update unter **Entwicklerwerkzeuge → Statistik**, ob Home Assistant für die neuen Sensoren Statistiken erzeugt.
+
+Der neue Umgebungsindex ist ebenfalls als Messwert (`measurement`) mit der Einheit Punkte klassifiziert. Füge die Umgebungsindex-Sensoren über die Entitätssuche zu einer Verlaufs- oder Statistikdiagramm-Karte hinzu, um Änderungen der gemeldeten Netzdichte über längere Zeiträume zu vergleichen. Der Kanalempfehlungs- und Auslastungshinweis-Sensor kann im normalen Zustandsverlauf verwendet werden. Historische Daten werden erst nach dem Anlegen der neuen Sensoren gesammelt; frühere Werte werden nicht rekonstruiert.
 
 **Hinweis:** Die getrennten TX- und RX-Kurven werden unabhängig dargestellt. Der bisherige kombinierte Sensor bleibt aus Kompatibilitätsgründen bestehen und sollte bis zur Prüfung der AVM-Messwertdefinition nicht als präzise Gesamtkanalbelegung interpretiert werden.
 ## Aktualisierungsintervall
@@ -167,6 +183,17 @@ Bei Problemen unter **Einstellungen → System → Protokolle** nach Einträgen 
 ## Datenschutz und Sicherheit
 
 Die Zugangsdaten werden als Daten des Home-Assistant-Konfigurationseintrags gespeichert. Verwende ein eigenes FRITZ!Box-Benutzerkonto mit den benötigten, möglichst eingeschränkten Berechtigungen. Teile keine Konfigurationsdateien oder Protokolle, die Zugangsdaten oder Session-IDs enthalten.
+
+## Entwicklung und Tests
+
+Die Python-Regressionstests für die Bewertungslogik laufen ohne Home-Assistant-Installation:
+
+```sh
+python -m unittest discover -s tests -v
+node --test tests/test_card.cjs
+```
+
+Der JavaScript-Test prüft die Karte mit simulierten Zuständen (kein Browser-/Home-Assistant-Systemtest). Beide Tests sowie Syntax- und Strukturprüfungen laufen im GitHub-Actions-Workflow. Ein Praxistest an echter FRITZ!Box-Hardware mit Home Assistant bleibt erforderlich.
 
 ## Entwicklung und Fehler melden
 

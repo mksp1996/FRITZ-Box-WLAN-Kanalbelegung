@@ -6,6 +6,7 @@ on:
       - 'fritzbox_wlan_channels.zip'
       - '.github/workflows/prepare-hacs.yml'
       - 'custom_components/fritzbox_wlan_channels/**'
+      - 'tests/**'
   workflow_dispatch:
 
 permissions:
@@ -17,8 +18,6 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
-        with:
-          ref: main
       - name: Validate integration structure and manifest
         run: |
           test -f custom_components/fritzbox_wlan_channels/manifest.json
@@ -41,3 +40,7 @@ jobs:
       - name: Check Lovelace card JavaScript syntax
         run: |
           node --check custom_components/fritzbox_wlan_channels/www/fritzbox-wlan-card.js
+      - name: Test channel analysis
+        run: python -m unittest discover -s tests -v
+      - name: Test Lovelace card
+        run: node --test tests/test_card.cjs

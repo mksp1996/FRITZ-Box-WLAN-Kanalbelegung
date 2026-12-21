@@ -7,6 +7,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .analysis import AIRTIME_WARNING_THRESHOLD, airtime_warning, analyze_channels, nonnegative_integer
 from .const import DOMAIN
 
 BANDS = (
@@ -116,14 +117,11 @@ def _channel_numbers(data: dict, band_key: str) -> set[int]:
 
 
 def _used_channel(band: dict):
-    value = band.get("usedChannel")
-    if value is None or value == 0:
-        value = band.get("currentChannel")
-    try:
-        value = int(value)
-        return value if value > 0 else None
-    except (TypeError, ValueError):
-        return None
+    for field in ("usedChannel", "currentChannel"):
+        value = nonnegative_integer(band.get(field))
+        if value:
+            return value
+    return None
 
 
 def _channel_width(band: dict):
@@ -163,6 +161,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
         entities.append(FritzBoxAirtimeComponentSensor(
             coordinator, entry, band_key, label, "rx_percent", "Empfangen"
         ))
+
+        for metric, suffix in (
+            ("recommended_channel", "Kanalempfehlung"),
+            ("current_index", "Umgebungsindex"),
+            ("airtime_warning", "Auslastungshinweis"),
+        ):
+            entities.append(FritzBoxAnalysisSensor(
+                coordinator, entry, band_key, label, metric, suffix
+            ))
 
         # One numeric sensor per channel allows native HA history/graph cards
         # to plot channel occupancy over time.
@@ -265,6 +272,55 @@ class FritzBoxBandSensor(_FritzBoxEntity):
             "channel_select_mode": _environment(self.coordinator.data or {}).get("channelSelectMode"),
             "channels": self.band.get("channels", []),
         })
+        return attrs
+
+
+class FritzBoxAnalysisSensor(_FritzBoxEntity):
+    """Read-only recommendation, network density index and airtime hint."""
+
+    def __init__(self, coordinator, entry, band_key, label, metric, suffix):
+        super().__init__(coordinator, entry, band_key, label, suffix)
+        self.metric = metric
+        self._attr_unique_id = f"{entry.entry_id}_{band_key}_{metric}"
+        self._attr_icon = {
+            "recommended_channel": "mdi:wifi-check",
+            "current_index": "mdi:chart-line",
+            "airtime_warning": "mdi:alert-circle-outline",
+        }[metric]
+        if metric == "current_index":
+            self._attr_native_unit_of_measurement = "Punkte"
+            self._attr_state_class = "measurement"
+            self._attr_suggested_display_precision = 1
+
+    @property
+    def native_value(self):
+        if not self.coordinator.last_update_success:
+            return None
+        if self.metric == "airtime_warning":
+            warning = airtime_warning(_airtime_samples(self.band))
+            return None if warning is None else ("Erhöht" if warning else "Unter Schwelle")
+        return analyze_channels(self.band, _used_channel(self.band))[self.metric]
+
+    @property
+    def extra_state_attributes(self):
+        attrs = {
+            "router_host": self._host,
+            "frequency_band": self.label,
+            "analysis_metric": self.metric,
+            "connection_ok": self.coordinator.last_update_success,
+        }
+        if not self.coordinator.last_update_success:
+            return attrs
+        if self.metric == "airtime_warning":
+            attrs["threshold_percent"] = AIRTIME_WARNING_THRESHOLD
+        elif self.metric == "recommended_channel":
+            attrs.update(analyze_channels(self.band, _used_channel(self.band)))
+        else:
+            attrs["index_source"] = "envApCount"
+            attrs["index_note"] = "Heuristischer Index (0–100 Punkte), keine WLAN-Qualitätsmessung"
+            attrs["current_network_count"] = analyze_channels(
+                self.band, _used_channel(self.band)
+            )["current_network_count"]
         return attrs
 
 

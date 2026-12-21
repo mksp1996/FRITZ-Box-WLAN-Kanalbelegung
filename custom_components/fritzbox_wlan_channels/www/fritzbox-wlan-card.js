@@ -1,5 +1,5 @@
 /* FRITZ!Box WLAN custom Lovelace card - no third-party frontend dependencies. */
-const CARD_VERSION = "0.8.0";
+const CARD_VERSION = "0.9.0";
 
 class FritzboxWlanCard extends HTMLElement {
   constructor() {
@@ -36,8 +36,13 @@ class FritzboxWlanCard extends HTMLElement {
       if (!routers.has(host)) routers.set(host, { host, name: host, bands: {} });
       const router = routers.get(host);
       router.name = a.friendly_name || router.name;
-      if (Array.isArray(a.channels)) router.bands[bandKey] = { entityId, state, attributes: a };
-      if (Array.isArray(a.airtime_samples)) router.bands[bandKey] = { ...(router.bands[bandKey] || {}), airtime: { entityId, state, attributes: a } };
+      const band = router.bands[bandKey] ||= {};
+      if (a.connection_ok === false) router.connectionError = true;
+      if (Array.isArray(a.channels)) Object.assign(band, { entityId, state, attributes: a });
+      if (Array.isArray(a.airtime_samples)) band.airtime = { entityId, state, attributes: a };
+      if (["recommended_channel", "current_index", "airtime_warning"].includes(a.analysis_metric)) {
+        (band.analysis ||= {})[a.analysis_metric] = state;
+      }
     }
     return [...routers.values()].sort((a, b) => a.host.localeCompare(b.host, undefined, { numeric: true }));
   }
@@ -46,15 +51,19 @@ class FritzboxWlanCard extends HTMLElement {
     return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
+  _usable(state) {
+    return state && !["unknown", "unavailable"].includes(state.state) && state.attributes?.connection_ok !== false;
+  }
+
   _chart(band, bandLabel) {
-    if (!band) return `<div class="empty">Für dieses Frequenzband liegen keine Daten vor.</div>`;
+    if (!this._usable(band?.state)) return `<div class="empty">Für dieses Frequenzband liegen keine Daten vor.</div>`;
     const a = band.attributes || {};
-    const channelRows = (a.channels || []).map(c => ({
-      channel: Number(c.value), count: Number(c.envApCount ?? 0),
+    const channelRows = (a.channels || []).filter(c => c && typeof c === "object" && c.envApCount != null && c.envApCount !== "" && typeof c.envApCount !== "boolean").map(c => ({
+      channel: Number(c.value), count: Number(c.envApCount),
       current: c.usedChannel === true || Number(c.value) === Number(a.current_channel ?? band.state.state),
       blocked: c.blocked === true, interference: c.interference === true,
       width: c.channelwidth
-    })).filter(c => Number.isFinite(c.channel)).sort((x, y) => x.channel - y.channel);
+    })).filter(c => Number.isInteger(c.channel) && c.channel > 0 && Number.isInteger(c.count) && c.count >= 0).sort((x, y) => x.channel - y.channel);
     if (!channelRows.length) return `<div class="empty">Keine Kanalinformationen verfügbar.</div>`;
 
     const maxCount = Math.max(1, ...channelRows.map(c => c.count));
@@ -83,7 +92,7 @@ class FritzboxWlanCard extends HTMLElement {
   }
 
   _airtimeChart(band) {
-    const samples = band?.airtime?.attributes?.airtime_samples || [];
+    const samples = this._usable(band?.airtime?.state) ? band.airtime.attributes.airtime_samples : [];
     if (!samples.length) return `<div class="empty">Keine AVM-Airtime-Messwerte verfügbar.</div>`;
     const w=620,h=150,l=38,r=12,t=10,b=25,pw=w-l-r,ph=h-t-b;
     const x=i=>l+(samples.length<2?0:i/(samples.length-1))*pw;
@@ -92,6 +101,34 @@ class FritzboxWlanCard extends HTMLElement {
     const grid=[0,25,50,75,100].map(v=>`<line x1="${l}" y1="${y(v)}" x2="${w-r}" y2="${y(v)}" class="grid"/><text x="${l-7}" y="${y(v)+4}" class="tick" text-anchor="end">${v}%</text>`).join('');
     const last=samples[samples.length-1];
     return `<div class="airtime-title">Funkauslastung (AVM-Messwerte)</div><div class="chart-wrap"><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Zeitverlauf der Funkauslastung">${grid}<path d="${path('tx_percent')}" class="line tx"/><path d="${path('rx_percent')}" class="line rx"/></svg></div><div class="legend"><span><i class="key txkey"></i>FRITZ!Box gesendet: ${Number(last.tx_percent).toFixed(1)}%</span><span><i class="key rxkey"></i>Empfangen / Fremdsignale: ${Number(last.rx_percent).toFixed(1)}%</span></div><div class="stats"><span>Gesamt <b>${Number(last.total_percent).toFixed(1)}%</b></span><span>${samples.length} Messpunkte</span></div>`;
+  }
+
+  _analysis(band) {
+    const analysis = band?.analysis;
+    if (!analysis) return "";
+    const recommendation = analysis.recommended_channel;
+    const index = analysis.current_index;
+    const warning = analysis.airtime_warning;
+    const info = recommendation?.attributes || {};
+    const validRecommendation = this._usable(recommendation) && Number.isInteger(Number(recommendation.state)) && Number(recommendation.state) > 0;
+    const validIndex = this._usable(index) && index.state !== "" && Number.isFinite(Number(index.state)) && Number(index.state) >= 0 && Number(index.state) <= 100;
+    const validWarning = this._usable(warning) && ["Erhöht", "Unter Schwelle"].includes(warning.state);
+    const reason = info.reason === "current_preferred" ? "Aktuellen Kanal beibehalten" : "Kanal als Alternative prüfen";
+    const details = [];
+    if (validRecommendation) {
+      if (info.recommended_network_count != null) details.push(`${this._esc(info.recommended_network_count)} gemeldete Netze`);
+      if (info.recommended_dfs === true) details.push("DFS gemeldet");
+      else if (info.recommended_dfs == null) details.push("DFS-Status unbekannt");
+      if (info.recommended_interference == null) details.push("Störungsstatus unbekannt");
+    }
+    const recommendationText = validRecommendation ? `<b>Kanal ${this._esc(recommendation.state)}</b><span>${reason}${details.length ? " · " + details.join(" · ") : ""}</span>` : "<span>Keine belastbare Empfehlung verfügbar</span>";
+    const indexText = validIndex ? `<b>${this._esc(index.state)} / 100 Punkte</b>` : "<b>–</b>";
+    const warningText = !validWarning ? "Keine Messwerte verfügbar" : warning.state === "Erhöht" ? "Hoher AVM-Einzelwert (≥ 80 %)" : "AVM-Einzelwerte unter 80 %";
+    return `<div class="analysis">
+      <div class="analysis-item"><span class="analysis-label">Kanalempfehlung</span>${recommendationText}</div>
+      <div class="analysis-item"><span class="analysis-label">Umgebungsindex</span>${indexText}<span>Netzdichte, keine gemessene WLAN-Qualität</span></div>
+      <div class="analysis-item ${validWarning && warning.state === "Erhöht" ? "high" : ""}"><span class="analysis-label">Auslastungshinweis</span><b>${warningText}</b></div>
+    </div>`;
   }
 
   _render() {
@@ -104,11 +141,11 @@ class FritzboxWlanCard extends HTMLElement {
         <div class="comparison-bands">${labels.map(([key, label]) => {
           const rows = routers.map(router => {
             const band = router.bands[key];
-            if (!band) return `<div class="compare-row unavailable"><span class="compare-router">${this._esc(router.host)}</span><span>Keine Daten</span></div>`;
+            if (!this._usable(band?.state)) return `<div class="compare-row unavailable"><span class="compare-router">${this._esc(router.host)}</span><span>Keine Daten</span></div>`;
             const a = band.attributes || {};
             const current = a.current_channel ?? band.state?.state ?? "–";
             const width = a.channel_width_mhz ? `${a.channel_width_mhz} MHz` : "–";
-            const samples = band.airtime?.attributes?.airtime_samples || [];
+            const samples = this._usable(band.airtime?.state) ? band.airtime.attributes.airtime_samples : [];
             const latest = samples.length ? `${Number(samples[samples.length - 1].total_percent).toFixed(1)}%` : "–";
             const foreign = a.foreign_network_count ?? "–";
             return `<div class="compare-row"><span class="compare-router">${this._esc(router.host)}</span><span>Kanal <b>${this._esc(current)}</b></span><span><b>${this._esc(width)}</b></span><span>Funk <b>${this._esc(latest)}</b></span><span>Fremd <b>${this._esc(foreign)}</b></span></div>`;
@@ -119,10 +156,10 @@ class FritzboxWlanCard extends HTMLElement {
 
     const content = routers.length ? comparison + routers.map(router => `
       <section class="router">
-        <div class="router-head"><div><div class="router-title">${this._esc(router.host)}</div><div class="sub">FRITZ!Box / Mesh-Knoten · ${Object.values(router.bands).some(band => band?.attributes?.connection_ok === false) ? "Verbindung gestört" : "Letzter Abruf erfolgreich"}</div></div><span class="dot ${Object.values(router.bands).some(band => band?.attributes?.connection_ok === false) ? "error" : ""}"></span></div>
+        <div class="router-head"><div><div class="router-title">${this._esc(router.host)}</div><div class="sub">FRITZ!Box / Mesh-Knoten · ${router.connectionError ? "Verbindung gestört" : Object.values(router.bands).some(band => this._usable(band.state)) ? "Letzter Abruf erfolgreich" : "Keine aktuellen Kanaldaten"}</div></div><span class="dot ${router.connectionError ? "error" : Object.values(router.bands).some(band => this._usable(band.state)) ? "" : "unknown"}"></span></div>
         <div class="bands">${labels.map(([key, label]) => {
           const band = router.bands[key];
-          return `<article class="band"><div class="band-head"><h3>${label}</h3>${band ? `<span class="pill">${this._esc(band.attributes.channel_width_mhz ? `${band.attributes.channel_width_mhz} MHz` : "Band erkannt")}</span>` : `<span class="pill muted">Nicht verfügbar</span>`}</div>${this._chart(band, label)}${this._airtimeChart(band)}</article>`;
+          return `<article class="band"><div class="band-head"><h3>${label}</h3>${this._usable(band?.state) ? `<span class="pill">${this._esc(band.attributes.channel_width_mhz ? `${band.attributes.channel_width_mhz} MHz` : "Band erkannt")}</span>` : `<span class="pill muted">Nicht verfügbar</span>`}</div>${this._analysis(band)}${this._chart(band, label)}${this._airtimeChart(band)}</article>`;
         }).join("")}</div>
       </section>`).join("") : `<div class="empty global">Noch keine FRITZ!Box-Kanaldaten gefunden. Prüfe, ob die Integration geladen ist und die Kanal-Sensoren Attribute wie <code>router_host</code> und <code>channels</code> besitzen.</div>`;
 
@@ -131,12 +168,12 @@ class FritzboxWlanCard extends HTMLElement {
         :host{display:block;width:100%;max-width:none;min-width:0;grid-column:1 / -1;color:var(--primary-text-color);font-family:var(--paper-font-body1_-_font-family,Roboto,"Arial",sans-serif)}
         ha-card{display:block;width:100%;max-width:none;box-sizing:border-box;padding:16px;background:var(--ha-card-background,var(--card-background-color));border-radius:var(--ha-card-border-radius,12px);overflow:hidden}
         .main-title{font-size:1.25rem;font-weight:600;margin:2px 0 16px}
-        .comparison{border:1px solid var(--divider-color);border-radius:12px;margin:0 0 16px;padding:14px}.comparison-title{font-size:1rem;font-weight:650;margin:0 0 12px}.comparison-bands{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}.compare-band{min-width:0;border:1px solid var(--divider-color);border-radius:9px;padding:10px}.compare-band h3{font-size:.95rem;margin:0 0 8px}.compare-row{display:flex;flex-wrap:wrap;align-items:center;gap:5px 10px;padding:8px 0;border-top:1px solid var(--divider-color);font-size:.74rem;color:var(--secondary-text-color)}.compare-router{font-weight:600;color:var(--primary-text-color);width:100%;overflow-wrap:anywhere}.compare-row b{color:var(--primary-text-color)}.compare-row.unavailable{opacity:.65}
+        .comparison{border:1px solid var(--divider-color);border-radius:12px;margin:0 0 16px;padding:14px}.comparison-title{font-size:1rem;font-weight:650;margin:0 0 12px}.comparison-bands{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:10px}.compare-band{min-width:0;border:1px solid var(--divider-color);border-radius:9px;padding:10px}.compare-band h3{font-size:.95rem;margin:0 0 8px}.compare-row{display:flex;flex-wrap:wrap;align-items:center;gap:5px 10px;padding:8px 0;border-top:1px solid var(--divider-color);font-size:.74rem;color:var(--secondary-text-color)}.compare-router{font-weight:600;color:var(--primary-text-color);width:100%;overflow-wrap:anywhere}.compare-row b{color:var(--primary-text-color)}.compare-row.unavailable{opacity:.65}
         .router{border:1px solid var(--divider-color);border-radius:12px;margin:0 0 16px;overflow:hidden}
         .router-head{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;background:var(--secondary-background-color)}
         .router-title{font-size:1.05rem;font-weight:600}.sub{font-size:.82rem;color:var(--secondary-text-color);margin-top:3px}
-        .dot{width:9px;height:9px;border-radius:50%;background:var(--success-color,#43a047)}.dot.error{background:var(--error-color,#db4437)}
-        .bands{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;padding:12px}
+        .dot{width:9px;height:9px;border-radius:50%;background:var(--success-color,#43a047)}.dot.error{background:var(--error-color,#db4437)}.dot.unknown{background:var(--disabled-text-color,#999)}
+        .bands{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:12px;padding:12px}
         .band{min-width:0;border:1px solid var(--divider-color);border-radius:10px;padding:12px}
         .band-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
         h3{font-size:1rem;margin:0;font-weight:600}.pill{font-size:.72rem;padding:4px 8px;border-radius:999px;background:var(--label-badge-background-color,var(--secondary-background-color));white-space:nowrap}.pill.muted{color:var(--secondary-text-color)}
@@ -146,7 +183,8 @@ class FritzboxWlanCard extends HTMLElement {
         .airtime-title{font-size:.82rem;font-weight:600;margin:16px 0 4px}.line{fill:none;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round}.line.tx{stroke:var(--success-color,#43a047)}.line.rx{stroke:var(--info-color,#42a5f5)}.legend{display:flex;flex-wrap:wrap;gap:8px 14px;font-size:.75rem;color:var(--secondary-text-color)}.key{display:inline-block;width:10px;height:3px;vertical-align:middle;margin-right:5px}.txkey{background:var(--success-color,#43a047)}.rxkey{background:var(--info-color,#42a5f5)}
         .stats{display:flex;flex-wrap:wrap;gap:8px 16px;padding-top:6px;font-size:.78rem;color:var(--secondary-text-color)}.stats b{color:var(--primary-text-color);margin-left:3px}
         .empty{padding:20px 8px;text-align:center;color:var(--secondary-text-color);font-size:.85rem}.global{padding:28px 12px}
-        @media(max-width:900px){.bands,.comparison-bands{grid-template-columns:repeat(2,minmax(0,1fr))}}
+        .analysis{display:grid;gap:8px;margin:10px 0 14px;padding:10px;border-radius:8px;background:var(--secondary-background-color);font-size:.77rem;overflow-wrap:anywhere}
+        .analysis-item{display:flex;flex-direction:column;gap:3px;color:var(--secondary-text-color)}.analysis-item b{font-size:.9rem;color:var(--primary-text-color)}.analysis-label{font-weight:600}.analysis-item.high b{color:var(--warning-color,#e69500)}
         @media(max-width:600px){ha-card{padding:12px}.bands,.comparison-bands{grid-template-columns:1fr}.bands{padding:8px}.stats{gap:6px 12px}}
       </style>
       <ha-card><div class="main-title">${this._esc(this._config.title)}</div>${content}</ha-card>`;
