@@ -14,5 +14,20 @@
     "error": {
       "cannot_connect": "Verbindung oder Anmeldung fehlgeschlagen. Adresse und Zugangsdaten prüfen."
     }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "WLAN-Überwachung",
+        "description": "Optionen gelten für diesen Router. Änderungen laden die Integration neu und starten das Messfenster neu.",
+        "data": {
+          "scan_interval": "Abfrageintervall (Sekunden, 30–600)",
+          "warning_threshold": "Warnschwelle je TX-/RX-Einzelwert (%, 1–100)",
+          "warning_polls": "Erhöhte Abrufe in Folge (1–10)",
+          "window_polls": "Messfenster in Abrufen (3–30)",
+          "notify_high_airtime": "Benachrichtigung in Home Assistant bei dauerhaft hoher Auslastung"
+        }
+      }
+    }
   }
 }

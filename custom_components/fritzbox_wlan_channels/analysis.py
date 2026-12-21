@@ -18,27 +18,11 @@ def nonnegative_integer(value):
     return None
 
 
-def analyze_channels(band, current_channel):
-    """Rank the reported individual channels, not full bonded configurations.
-
-    No channel is proposed if its blocking status or count is unknown.
-    A reported interference flag excludes a candidate; an unknown interference
-    or DFS status is surfaced rather than interpreted as a known safe state.
-    """
-    result = {
-        "recommended_channel": None,
-        "current_index": None,
-        "current_network_count": None,
-        "recommended_network_count": None,
-        "recommended_dfs": None,
-        "recommended_interference": None,
-        "candidate_count": 0,
-        "reason": "missing_data",
-    }
+def channel_entries(band):
+    """Return unique, valid channel entries; discard duplicate numbers."""
     channels = band.get("channels") if isinstance(band, dict) else None
     if not isinstance(channels, list):
-        return result
-
+        return {}
     entries = {}
     duplicates = set()
     for entry in channels:
@@ -53,6 +37,42 @@ def analyze_channels(band, current_channel):
     for number in duplicates:
         del entries[number]
 
+    return entries
+
+
+def eligible_channels(band):
+    """Return candidates unblocked according to AVM, with a known count."""
+    return {
+        number: entry for number, entry in channel_entries(band).items()
+        if nonnegative_integer(entry.get("envApCount")) is not None
+        and entry.get("blocked") is False
+        and entry.get("interference") is not True
+    }
+
+
+def analyze_channels(band, current_channel, mean_counts=None):
+    """Rank the reported individual channels, not full bonded configurations.
+
+    No channel is proposed if its blocking status or count is unknown.
+    A reported interference flag excludes a candidate; an unknown interference
+    or DFS status is surfaced rather than interpreted as a known safe state.
+    """
+    result = {
+        "recommended_channel": None,
+        "current_index": None,
+        "current_network_count": None,
+        "recommended_network_count": None,
+        "recommended_mean_network_count": None,
+        "recommended_dfs": None,
+        "recommended_interference": None,
+        "candidate_count": 0,
+        "reason": "missing_data",
+    }
+    channels = band.get("channels") if isinstance(band, dict) else None
+    if not isinstance(channels, list):
+        return result
+
+    entries = channel_entries(band)
     current = entries.get(current_channel, {})
     count = nonnegative_integer(current.get("envApCount"))
     if count is not None:
@@ -61,17 +81,16 @@ def analyze_channels(band, current_channel):
         result["current_index"] = round(100 / (1 + count / INDEX_SCALE), 1)
 
     candidates = []
-    for number, entry in entries.items():
+    for number, entry in eligible_channels(band).items():
         count = nonnegative_integer(entry.get("envApCount"))
-        if count is None or entry.get("blocked") is not False:
+        if mean_counts is not None and number not in mean_counts:
             continue
-        if entry.get("interference") is True:
-            continue
+        mean_count = mean_counts[number] if mean_counts is not None else count
         # Prefer an explicit lack of interference; prefer the current channel
         # on otherwise equal observations to avoid needless channel changes.
         rank = (
             entry.get("interference") is not False,
-            count,
+            mean_count,
             number != current_channel,
             entry.get("dfs") is not False,
             number,
@@ -80,13 +99,14 @@ def analyze_channels(band, current_channel):
 
     result["candidate_count"] = len(candidates)
     if not candidates:
-        result["reason"] = "no_candidate"
+        result["reason"] = "warming_up" if mean_counts is not None and eligible_channels(band) else "no_candidate"
         return result
 
     _, number, entry, count = min(candidates, key=lambda item: item[0])
     result.update(
         recommended_channel=number,
         recommended_network_count=count,
+        recommended_mean_network_count=round(mean_counts[number], 2) if mean_counts is not None else None,
         recommended_dfs=entry.get("dfs") if type(entry.get("dfs")) is bool else None,
         recommended_interference=(
             entry.get("interference") if type(entry.get("interference")) is bool else None
@@ -96,7 +116,7 @@ def analyze_channels(band, current_channel):
     return result
 
 
-def airtime_warning(samples):
+def airtime_warning(samples, threshold=AIRTIME_WARNING_THRESHOLD):
     """Flag high individual AVM series values; never rely on their capped sum."""
     if not samples or not isinstance(samples[-1], dict):
         return None
@@ -106,4 +126,4 @@ def airtime_warning(samples):
         type(value) in (int, float) and 0 <= value <= 100 for value in values
     ):
         return None
-    return any(value >= AIRTIME_WARNING_THRESHOLD for value in values)
+    return any(value >= threshold for value in values)

@@ -1,0 +1,33 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "FRITZ!Box WLAN channels",
+        "description": "Connect to the FRITZ!Box. The username can be left empty if not needed.",
+        "data": {
+          "host": "FRITZ!Box address",
+          "username": "Username",
+          "password": "Password"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Unable to connect or sign in. Check address and credentials."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "WLAN monitoring",
+        "description": "Settings apply to this router. Changing them reloads the integration and restarts the observation window.",
+        "data": {
+          "scan_interval": "Polling interval (seconds, 30–600)",
+          "warning_threshold": "Threshold per TX/RX value (%, 1–100)",
+          "warning_polls": "Consecutive high polls (1–10)",
+          "window_polls": "Observation window (polls, 3–30)",
+          "notify_high_airtime": "Home Assistant notification for sustained high values"
+        }
+      }
+    }
+  }
+}

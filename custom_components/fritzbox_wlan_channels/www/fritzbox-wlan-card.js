@@ -1,5 +1,5 @@
 /* FRITZ!Box WLAN custom Lovelace card - no third-party frontend dependencies. */
-const CARD_VERSION = "0.9.0";
+const CARD_VERSION = "0.10.0";
 
 class FritzboxWlanCard extends HTMLElement {
   constructor() {
@@ -40,7 +40,7 @@ class FritzboxWlanCard extends HTMLElement {
       if (a.connection_ok === false) router.connectionError = true;
       if (Array.isArray(a.channels)) Object.assign(band, { entityId, state, attributes: a });
       if (Array.isArray(a.airtime_samples)) band.airtime = { entityId, state, attributes: a };
-      if (["recommended_channel", "current_index", "airtime_warning"].includes(a.analysis_metric)) {
+      if (["recommended_channel", "current_index", "airtime_warning", "tx_average", "rx_average", "tx_peak", "rx_peak"].includes(a.analysis_metric)) {
         (band.analysis ||= {})[a.analysis_metric] = state;
       }
     }
@@ -112,22 +112,45 @@ class FritzboxWlanCard extends HTMLElement {
     const info = recommendation?.attributes || {};
     const validRecommendation = this._usable(recommendation) && Number.isInteger(Number(recommendation.state)) && Number(recommendation.state) > 0;
     const validIndex = this._usable(index) && index.state !== "" && Number.isFinite(Number(index.state)) && Number(index.state) >= 0 && Number(index.state) <= 100;
-    const validWarning = this._usable(warning) && ["Erhöht", "Unter Schwelle"].includes(warning.state);
+    const validWarning = this._usable(warning) && ["Erhöht", "Beobachtung", "Unter Schwelle"].includes(warning.state);
     const reason = info.reason === "current_preferred" ? "Aktuellen Kanal beibehalten" : "Kanal als Alternative prüfen";
     const details = [];
     if (validRecommendation) {
-      if (info.recommended_network_count != null) details.push(`${this._esc(info.recommended_network_count)} gemeldete Netze`);
+      if (info.recommended_mean_network_count != null) {
+        details.push(`Ø ${this._esc(info.recommended_mean_network_count)} Netze aus ${this._esc(info.recommended_observations)} Abrufen`);
+      }
+      if (info.recommended_network_count != null) details.push(`zuletzt ${this._esc(info.recommended_network_count)} gemeldete Netze`);
       if (info.recommended_dfs === true) details.push("DFS gemeldet");
       else if (info.recommended_dfs == null) details.push("DFS-Status unbekannt");
       if (info.recommended_interference == null) details.push("Störungsstatus unbekannt");
     }
-    const recommendationText = validRecommendation ? `<b>Kanal ${this._esc(recommendation.state)}</b><span>${reason}${details.length ? " · " + details.join(" · ") : ""}</span>` : "<span>Keine belastbare Empfehlung verfügbar</span>";
+    const recommendationText = validRecommendation ? `<b>Kanal ${this._esc(recommendation.state)}</b><span>${reason}${details.length ? " · " + details.join(" · ") : ""}</span>` : recommendation?.state === "unknown" && info.reason === "warming_up" && info.connection_ok !== false
+      ? "<span>Sammle mindestens 3 Abrufe für die Empfehlung</span>" : "<span>Keine belastbare Empfehlung verfügbar</span>";
     const indexText = validIndex ? `<b>${this._esc(index.state)} / 100 Punkte</b>` : "<b>–</b>";
-    const warningText = !validWarning ? "Keine Messwerte verfügbar" : warning.state === "Erhöht" ? "Hoher AVM-Einzelwert (≥ 80 %)" : "AVM-Einzelwerte unter 80 %";
+    const w = warning?.attributes || {};
+    const threshold = this._esc(w.threshold_percent ?? 80);
+    const progress = w.warning_polls != null ? ` (${this._esc(w.consecutive_high_polls ?? 0)}/${this._esc(w.warning_polls)} Abrufe)` : "";
+    const warningText = !validWarning ? "Keine Messwerte verfügbar"
+      : warning.state === "Erhöht" ? `Hoher AVM-Einzelwert (≥ ${threshold} %)${progress}`
+      : warning.state === "Beobachtung" ? `Erhöhten Wert beobachten${progress}`
+      : `AVM-Einzelwerte unter ${threshold} %`;
+    const statKeys = ["tx_average", "rx_average", "tx_peak", "rx_peak"];
+    const pct = key => {
+      const state = analysis[key];
+      return this._usable(state) && state.state !== "" && Number.isFinite(Number(state.state)) && Number(state.state) >= 0 && Number(state.state) <= 100
+        ? `${this._esc(state.state)} %` : "–";
+    };
+    const stats = statKeys.some(key => analysis[key]) ? `<div class="analysis-item">
+      <span class="analysis-label">AVM-Einzelwerte · letzte Abrufe</span>
+      <span>Senden Ø <b>${pct("tx_average")}</b> · Spitze <b>${pct("tx_peak")}</b></span>
+      <span>Empfangen Ø <b>${pct("rx_average")}</b> · Spitze <b>${pct("rx_peak")}</b></span>
+      ${this._usable(analysis.tx_average) ? `<span>${this._esc(analysis.tx_average.attributes?.airtime_observations ?? "–")}/${this._esc(analysis.tx_average.attributes?.window_polls ?? "–")} Abrufe</span>` : ""}
+    </div>` : "";
     return `<div class="analysis">
       <div class="analysis-item"><span class="analysis-label">Kanalempfehlung</span>${recommendationText}</div>
       <div class="analysis-item"><span class="analysis-label">Umgebungsindex</span>${indexText}<span>Netzdichte, keine gemessene WLAN-Qualität</span></div>
       <div class="analysis-item ${validWarning && warning.state === "Erhöht" ? "high" : ""}"><span class="analysis-label">Auslastungshinweis</span><b>${warningText}</b></div>
+      ${stats}
     </div>`;
   }
 

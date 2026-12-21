@@ -11,7 +11,8 @@ Home-Assistant-Integration zur Anzeige der WLAN-Kanalbelegung und Funkumgebung e
 - Anzahl erkannter fremder WLAN-Netze pro Frequenzband.
 - Sensoren zur Anzahl erkannter Netze je WLAN-Kanal, die bei neu gemeldeten Kanälen automatisch ergänzt werden.
 - Auslesen der von FRITZ!OS gelieferten Airtime-Messreihen.
-- Kanalempfehlung je Frequenzband, Umgebungsindex (0–100 Punkte) und Hinweis auf hohe AVM-Einzelwerte.
+- Kanalempfehlung je Frequenzband auf Basis mehrerer Abrufe, Umgebungsindex (0–100 Punkte) und Hinweis auf anhaltend hohe AVM-Einzelwerte.
+- Einstellbare WLAN-Überwachung pro Router einschließlich Abfrageintervall, Warnschwelle, Messfenster, getrennten TX-/RX-Durchschnitts- und Spitzenwerten sowie optionalen Home-Assistant-Benachrichtigungen.
 - Eigene Lovelace-Karte mit Kanaldiagrammen, Messkurven und Vergleich der eingerichteten FRITZ!Box-/Mesh-Knoten; die Spalten passen sich der verfügbaren Kartenbreite an.
 - Lokale Abfrage im Heimnetz; keine externe Cloud-Verbindung ist für den Datenabruf vorgesehen.
 
@@ -62,9 +63,11 @@ Für jedes vom Router unterstützte Frequenzband werden folgende Sensorarten ang
 | WLAN Funkauslastung Senden | Separater TX-Messwert in Prozent, mit Verlauf |
 | WLAN Funkauslastung Empfangen | Separater RX-Messwert in Prozent, mit Verlauf |
 | Kanal-Netze | Anzahl der von AVM auf diesem einzelnen Kanal erkannten Access Points |
-| WLAN Kanalempfehlung | Kandidat aus der gemeldeten Kanalliste (nur Empfehlung) |
+| WLAN Kanalempfehlung | Kandidat aus der gemeldeten Kanalliste nach mindestens drei gültigen Abrufen (nur Empfehlung) |
 | WLAN Umgebungsindex | Netzwerkdichte des aktuellen Kanals als heuristischer Wert von 0 bis 100 Punkten, mit Langzeitstatistik |
-| WLAN Auslastungshinweis | `Erhöht`, wenn der letzte gültige TX- oder RX-Einzelwert mindestens 80 % beträgt, sonst `Unter Schwelle` |
+| WLAN Auslastungshinweis | `Erhöht` nach mehreren hohen Abrufen, davor `Beobachtung`, sonst `Unter Schwelle` |
+| WLAN Senden / Empfangen Durchschnitt | Separate TX-/RX-Mittelwerte im gleitenden Abruffenster in Prozent |
+| WLAN Senden / Empfangen Spitzenwert | Separate TX-/RX-Maximalwerte im gleitenden Abruffenster in Prozent |
 
 Zusätzliche Attribute enthalten – sofern von FRITZ!OS geliefert – unter anderem Kanalinformationen, erkannte Netzwerke, DFS-/Blockierungsinformationen, Messzeitpunkte sowie getrennte Sende- und Empfangswerte.
 
@@ -72,13 +75,16 @@ Die Kanal-Netze-Sensoren werden dynamisch erweitert: Meldet die FRITZ!Box nach e
 
 Nicht jedes Routermodell liefert Daten für alle Frequenzbänder oder Messwerte. Fehlende Werte können daher als **Nicht verfügbar** erscheinen und bedeuten nicht automatisch einen Fehler.
 
-## WLAN-Analyse und Kanalempfehlung (ab v0.9.0)
+## WLAN-Analyse und Kanalempfehlung
 
-Pro Router und Frequenzband gibt es drei zusätzliche Sensoren. Die Karte zeigt die Ergebnisse oberhalb der bisherigen Diagramme an.
+Die Karte zeigt die Ergebnisse pro Router und Frequenzband oberhalb der bisherigen Diagramme an.
 
-- **Kanalempfehlung:** berücksichtigt ausschließlich Kanäle, die FRITZ!OS meldet, für die eine gültige Netzanzahl vorliegt und die ausdrücklich nicht als blockiert gemeldet sind (`blocked: false`). Gemeldete Störungen (`interference: true`) schließen einen Kandidaten aus. Ein explizit störungsfreier Kanal wird gegenüber einem Kanal mit unbekanntem Störungsstatus bevorzugt. Anschließend entscheidet die niedrigere Netzanzahl. Bei Gleichstand wird der aktuelle Kanal bevorzugt; ansonsten erhält ein ausdrücklich nicht als DFS gekennzeichneter Kanal Vorrang, danach die kleinere Kanalnummer. DFS- und unbekannte Störungsinformationen werden angezeigt. Fehlen geeignete Daten, bleibt die Empfehlung unbekannt.
+- **Kanalempfehlung:** berücksichtigt ausschließlich Kanäle, die FRITZ!OS meldet, für die eine gültige Netzanzahl vorliegt und die ausdrücklich nicht als blockiert gemeldet sind (`blocked: false`). Gemeldete Störungen (`interference: true`) schließen einen Kandidaten aus. Ein Kanal mit ausdrücklich nicht gemeldeter Störung wird gegenüber einem Kanal mit unbekanntem Störungsstatus bevorzugt. Anschließend entscheidet die niedrigere mittlere Netzanzahl innerhalb des Abruffensters. Ein Kandidat benötigt mindestens drei aufeinanderfolgende gültige Abrufe. Blockierte, gestörte oder verschwundene Kandidaten werden sofort ausgeschlossen und müssen später erneut Beobachtungen sammeln. Bei Gleichstand wird der aktuelle Kanal bevorzugt; ansonsten erhält ein ausdrücklich nicht als DFS gekennzeichneter Kanal Vorrang, danach die kleinere Kanalnummer. DFS- und unbekannte Störungsinformationen werden angezeigt. Fehlen geeignete Daten, bleibt die Empfehlung unbekannt.
 - **Umgebungsindex:** berechnet aus der für den aktuellen Kanal gemeldeten Netzanzahl `n` nach `100 / (1 + n / 5)`. Bei null Netzen ergibt das 100 Punkte, bei fünf 50 Punkte, bei 15 25 Punkte. Der Skalierungsfaktor 5 ist eine bewusst gewählte Heuristik und keine physikalische Messgröße. Ein niedriger Wert zeigt viele gemeldete Netze an, nicht nachgewiesene Überlastung. Fehlt die Netzanzahl des aktuellen Kanals, wird kein Index ausgegeben.
-- **Auslastungshinweis:** nutzt den letzten gültigen AVM-TX- oder RX-Einzelwert. Ab 80 % zeigt er `Erhöht` an. Das ist eine feste, vorläufige Warnschwelle, keine Messung der gesamten Kanalauslastung. Ohne gültige Messwerte ist der Zustand unbekannt. Für Benachrichtigungen kann in Home Assistant eine eigene Automation mit dem Zustandswechsel dieses Sensors zu `Erhöht` eingerichtet werden; die Integration versendet selbst keine Benachrichtigungen.
+- **Auslastungshinweis:** nutzt den letzten gültigen AVM-TX- oder RX-Einzelwert pro Abruf. Bei hohen Einzelwerten zeigt er zunächst `Beobachtung` an, bei der eingestellten Zahl aufeinanderfolgender hoher Abrufe `Erhöht`. Standard: 80 % und drei Abrufe. Ein niedriger Abruf unterbricht die Folge. Ohne gültige Messwerte oder bekannten aktuellen Kanal ist der Zustand unbekannt.
+- **Durchschnitt und Spitzenwert:** je ein numerischer Sensor für TX- und RX-Durchschnitt sowie TX- und RX-Maximum der letzten gültigen Abrufe im konfigurierten Fenster. Diese Sensoren sind als Messwerte für Home-Assistant-Langzeitstatistiken klassifiziert. Sie beziehen sich auf abgefragte Einzelwerte, nicht alle Funkereignisse zwischen den Abfragen.
+
+Die Beobachtungsfenster werden im Arbeitsspeicher gehalten. Neustart, Neuladen, fehlgeschlagene Abrufe und Kanalwechsel beginnen ein neues Fenster. Fehlende Kanal- bzw. Airtime-Daten verwerfen die jeweilige Teilhistorie. Die Home-Assistant-Recorder-Historie bestehender Sensoren bleibt davon unberührt. Wiederholt gelieferte AVM-Werte zählen als Abrufe; sie sind nicht zwangsläufig unabhängige Messungen. `Erhöht` bedeutet daher nicht nachgewiesene ununterbrochene Überlastung.
 
 **Wichtig:** Die Bewertung verwendet die gemeldeten Netzanzahlen unverändert. Sie modelliert weder überlappende Nachbarkanäle noch gebündelte 40/80/160/320-MHz-Kanalbreiten, Signalstärke, Durchsatz oder regionale Kanalzulässigkeit. Die genaue Bedeutung der AVM-Felder und der getrennten Airtime-Kurven hängt vom FRITZ!OS-Modell bzw. der Firmware ab und ist nicht vollständig verifiziert. Die Empfehlung ist eine Orientierung, kein Nachweis für eine bessere Verbindung. Prüfe den Kanal und die Kanalbreite in der FRITZ!Box-Oberfläche. Die Integration verändert **keine** Router- oder WLAN-Einstellungen.
 
@@ -121,11 +127,11 @@ type: custom:fritzbox-wlan-card
 title: FRITZ!Box WLAN-Kanalbelegung
 ```
 
-Die Karte erkennt die Router anhand der Attribute der Integration-Sensoren automatisch. Sie zeigt die verfügbaren Frequenzbänder, Kanalbelegung, Kanalbreite, Fremdnetze und – sofern vorhanden – Airtime-Messwerte. Ab v0.9.0 zeigt sie zusätzlich die Kanalempfehlung, den Umgebungsindex und den Auslastungshinweis an. Bei einem schmalen Dashboard passen sich die Spalten an die Kartenbreite an. Nach dem Update kann ein Neuladen des Browsers erforderlich sein.
+Die Karte erkennt die Router anhand der Attribute der Integration-Sensoren automatisch. Sie zeigt die verfügbaren Frequenzbänder, Kanalbelegung, Kanalbreite, Fremdnetze und – sofern vorhanden – Airtime-Messwerte. Sie zeigt zusätzlich Kanalempfehlung, Umgebungsindex, Auslastungshinweis und das gleitende TX-/RX-Fenster mit Durchschnitt und Spitze an. Bei einem schmalen Dashboard passen sich die Spalten an die Kartenbreite an. Nach dem Update kann ein Neuladen des Browsers erforderlich sein.
 
 ## Verlaufsdiagramme
 
-Die Integration stellt die von FRITZ!OS gelieferten Sende- und Empfangswerte jetzt als **eigene numerische Sensoren** bereit. Home Assistant kann deren Zustände dadurch im Verlauf speichern und in Diagrammen darstellen. Die Sensoren werden im 60-Sekunden-Takt aktualisiert, sofern die FRITZ!Box Messwerte liefert.
+Die Integration stellt die von FRITZ!OS gelieferten Sende- und Empfangswerte jetzt als **eigene numerische Sensoren** bereit. Home Assistant kann deren Zustände dadurch im Verlauf speichern und in Diagrammen darstellen. Die Sensoren werden standardmäßig alle 60 Sekunden aktualisiert, sofern die FRITZ!Box Messwerte liefert; das Intervall ist pro Router einstellbar.
 
 ### Verlaufskarte im Dashboard
 
@@ -149,12 +155,28 @@ Du kannst die gleiche Karte für 5 GHz und 6 GHz anlegen. In der UI-Kartenbearbe
 
 Die Verlaufsdiagramm-Karte verwendet die von Home Assistant aufgezeichneten Zustände. Für längere Zeiträume (Wochen/Monate) müssen die Sensoren Langzeitstatistiken unterstützen und die Recorder-/Statistikdatenbank muss aktiv sein. Die neuen TX-/RX-Sensoren sind als Messwerte (`measurement`) klassifiziert. Prüfe nach dem Update unter **Entwicklerwerkzeuge → Statistik**, ob Home Assistant für die neuen Sensoren Statistiken erzeugt.
 
-Der neue Umgebungsindex ist ebenfalls als Messwert (`measurement`) mit der Einheit Punkte klassifiziert. Füge die Umgebungsindex-Sensoren über die Entitätssuche zu einer Verlaufs- oder Statistikdiagramm-Karte hinzu, um Änderungen der gemeldeten Netzdichte über längere Zeiträume zu vergleichen. Der Kanalempfehlungs- und Auslastungshinweis-Sensor kann im normalen Zustandsverlauf verwendet werden. Historische Daten werden erst nach dem Anlegen der neuen Sensoren gesammelt; frühere Werte werden nicht rekonstruiert.
+Der Umgebungsindex ist ebenfalls als Messwert (`measurement`) mit der Einheit Punkte klassifiziert. Füge die Umgebungsindex-Sensoren über die Entitätssuche zu einer Verlaufs- oder Statistikdiagramm-Karte hinzu, um Änderungen der gemeldeten Netzdichte über längere Zeiträume zu vergleichen. Die TX-/RX-Durchschnitts- und Spitzenwertsensoren können ebenfalls zu Verlaufs- oder Statistikdiagrammen hinzugefügt werden. Kanalempfehlung und Auslastungshinweis können im normalen Zustandsverlauf verwendet werden. Historische Daten werden erst nach dem Anlegen der neuen Sensoren gesammelt; frühere Werte werden nicht rekonstruiert.
 
 **Hinweis:** Die getrennten TX- und RX-Kurven werden unabhängig dargestellt. Der bisherige kombinierte Sensor bleibt aus Kompatibilitätsgründen bestehen und sollte bis zur Prüfung der AVM-Messwertdefinition nicht als präzise Gesamtkanalbelegung interpretiert werden.
-## Aktualisierungsintervall
+## Individuelle WLAN-Überwachung (ab v0.10.0)
 
-Die Integration fragt die FRITZ!Box derzeit standardmäßig alle 60 Sekunden ab. Der Wert ist fest in der Integration hinterlegt.
+Öffne **Einstellungen → Geräte & Dienste → FRITZ!Box WLAN-Kanalbelegung → Konfigurieren** beim gewünschten Router. Die Einstellungen gelten pro Integrationseintrag; Zugangsdaten und bestehende Entitäts-IDs bleiben erhalten.
+
+| Einstellung | Standard | Bereich |
+|---|---:|---|
+| Aktualisierungsintervall | 60 Sekunden | 30–600 Sekunden |
+| Warnschwelle je TX-/RX-Einzelwert | 80 % | 1–100 % |
+| Erhöhte Abrufe in Folge | 3 | 1–10 |
+| Gleitendes Messfenster | 10 Abrufe | 3–30 |
+| Home-Assistant-Benachrichtigungen | Aus | An/Aus |
+
+Nach dem Speichern wird der Eintrag neu geladen und die Beobachtungen beginnen erneut. Bei 60 Sekunden Intervall ist eine Empfehlung frühestens beim dritten gültigen Abruf möglich (etwa zwei Minuten nach dem ersten). Längere Intervalle schonen die FRITZ!Box; die tatsächliche Abfragezeit kann abweichen.
+
+### Benachrichtigungen
+
+Wenn aktiviert, wird für jeden Router und jedes Frequenzband einmal pro Warnphase eine dauerhafte Benachrichtigung in der Home-Assistant-Oberfläche erstellt. Bei Unterschreiten der Schwelle, fehlenden Daten oder Entladen des Eintrags wird dieselbe Benachrichtigung entfernt. Manuelles Wegklicken erzeugt während derselben Warnphase keine neue Nachricht. Es werden keine Push-Nachrichten an Mobilgeräte verschickt; hierfür kann eine eigene Automation auf den Zustand `Erhöht` des Auslastungshinweis-Sensors reagieren.
+
+Der Auslastungshinweis behält seine bisherige Entitäts-ID. Seit v0.10.0 setzt er standardmäßig mehrere hohe Abrufe voraus; um das Verhalten von v0.9.0 wiederherzustellen, stelle die erforderliche Abrufzahl auf 1. Kanalempfehlungen benötigen immer drei geeignete Abrufe.
 
 ## Fehlerbehebung
 
@@ -193,7 +215,7 @@ python -m unittest discover -s tests -v
 node --test tests/test_card.cjs
 ```
 
-Der JavaScript-Test prüft die Karte mit simulierten Zuständen (kein Browser-/Home-Assistant-Systemtest). Beide Tests sowie Syntax- und Strukturprüfungen laufen im GitHub-Actions-Workflow. Ein Praxistest an echter FRITZ!Box-Hardware mit Home Assistant bleibt erforderlich.
+Der JavaScript-Test prüft die Karte mit simulierten Zuständen (kein Browser-/Home-Assistant-Systemtest). Beide Tests sowie Syntax- und Strukturprüfungen laufen im GitHub-Actions-Workflow. Ein Praxistest des Optionsdialogs, der Benachrichtigungen und der Messwerte an echter FRITZ!Box-Hardware mit Home Assistant bleibt erforderlich. Die Tests simulieren Abrufe, Benachrichtigungsaktionen und Sensorzustände und benötigen keine Home-Assistant-Installation.
 
 ## Entwicklung und Fehler melden
 

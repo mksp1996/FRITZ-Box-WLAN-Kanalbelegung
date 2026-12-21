@@ -51,3 +51,35 @@ test("unavailable sensor data is not rendered as a fresh recommendation", () => 
   assert.match(card.shadowRoot.innerHTML, /Verbindung gestört/);
   assert.doesNotMatch(card.shadowRoot.innerHTML, /71\.4 \/ 100 Punkte|Hoher AVM-Einzelwert/);
 });
+
+test("uses configurable threshold, warning progress and window statistics", () => {
+  const card = new Card();
+  card.hass = { states: {
+    channel,
+    recommendation: entity("unknown", {analysis_metric:"recommended_channel", reason:"warming_up"}),
+    warning: entity("Beobachtung", {analysis_metric:"airtime_warning", threshold_percent:65, warning_polls:4, consecutive_high_polls:2}),
+    txAverage: entity("42.5", {analysis_metric:"tx_average", airtime_observations:3, window_polls:10}),
+    txPeak: entity("90", {analysis_metric:"tx_peak"}),
+    rxAverage: entity("20", {analysis_metric:"rx_average"}),
+    rxPeak: entity("35", {analysis_metric:"rx_peak"})
+  } };
+  assert.match(card.shadowRoot.innerHTML, /Sammle mindestens 3 Abrufe/);
+  assert.match(card.shadowRoot.innerHTML, /Erhöhten Wert beobachten \(2\/4 Abrufe\)/);
+  assert.match(card.shadowRoot.innerHTML, /42\.5 %/);
+  assert.match(card.shadowRoot.innerHTML, /90 %/);
+  assert.match(card.shadowRoot.innerHTML, /3\/10 Abrufe/);
+  card.hass = { states: { channel, warning: entity("Erhöht", {analysis_metric:"airtime_warning", threshold_percent:65, warning_polls:4, consecutive_high_polls:4}) } };
+  assert.match(card.shadowRoot.innerHTML, /≥ 65 %\) \(4\/4 Abrufe\)/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /≥ 80 %/);
+});
+
+test("shows mean network count and excludes unavailable statistics", () => {
+  const card = new Card();
+  card.hass = {states: {
+    channel,
+    recommendation: entity("6", {analysis_metric:"recommended_channel", recommended_network_count:1, recommended_mean_network_count:2.5, recommended_observations:4, reason:"current_preferred"}),
+    average: entity("99", {analysis_metric:"tx_average", connection_ok:false}),
+  }};
+  assert.match(card.shadowRoot.innerHTML, /Ø 2\.5 Netze aus 4 Abrufen/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML, /99 %/);
+});
