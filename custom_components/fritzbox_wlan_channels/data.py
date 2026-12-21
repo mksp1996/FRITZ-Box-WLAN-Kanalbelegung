@@ -29,13 +29,18 @@ def _band_data(data: dict, band_key: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
-def _scanlist(data: dict) -> list[dict]:
-    """AVM firmware variants put scanlist either beside or inside environment.data."""
+def _raw_scanlist(data: dict):
+    """Distinguish a missing/invalid scan list from an explicitly empty one."""
     root = _environment_root(data)
     entries = _environment(data).get("scanlist")
     if not isinstance(entries, list):
-        entries = root.get("scanlist", [])
-    return [item for item in entries if isinstance(item, dict)] if isinstance(entries, list) else []
+        entries = root.get("scanlist")
+    return entries if isinstance(entries, list) else None
+
+
+def _scanlist(data: dict) -> list[dict]:
+    """AVM firmware variants put scanlist beside or inside environment.data."""
+    return [item for item in (_raw_scanlist(data) or []) if isinstance(item, dict)]
 
 
 def _foreign_networks(data: dict, band_key: str) -> list[dict]:

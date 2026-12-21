@@ -12,6 +12,7 @@ Home-Assistant-Integration zur Anzeige der WLAN-Kanalbelegung und Funkumgebung e
 - Sensoren zur Anzahl erkannter Netze je WLAN-Kanal, die bei neu gemeldeten Kanälen automatisch ergänzt werden.
 - Auslesen der von FRITZ!OS gelieferten Airtime-Messreihen.
 - Kanalempfehlung je Frequenzband auf Basis mehrerer Abrufe, Umgebungsindex (0–100 Punkte) und Hinweis auf anhaltend hohe AVM-Einzelwerte.
+- Filterbare WLAN-Umgebungsliste pro Router und Frequenzband, getrennte Signalwertskalen, 2,4-GHz-Referenzmodell für mögliche Kanalüberlappungen und erweiterter Mesh-Vergleich.
 - Einstellbare WLAN-Überwachung pro Router einschließlich Abfrageintervall, Warnschwelle, Messfenster, getrennten TX-/RX-Durchschnitts- und Spitzenwerten sowie optionalen Home-Assistant-Benachrichtigungen.
 - Eigene Lovelace-Karte mit Kanaldiagrammen, Messkurven und Vergleich der eingerichteten FRITZ!Box-/Mesh-Knoten; die Spalten passen sich der verfügbaren Kartenbreite an.
 - Lokale Abfrage im Heimnetz; keine externe Cloud-Verbindung ist für den Datenabruf vorgesehen.
@@ -68,6 +69,8 @@ Für jedes vom Router unterstützte Frequenzband werden folgende Sensorarten ang
 | WLAN Auslastungshinweis | `Erhöht` nach mehreren hohen Abrufen, davor `Beobachtung`, sonst `Unter Schwelle` |
 | WLAN Senden / Empfangen Durchschnitt | Separate TX-/RX-Mittelwerte im gleitenden Abruffenster in Prozent |
 | WLAN Senden / Empfangen Spitzenwert | Separate TX-/RX-Maximalwerte im gleitenden Abruffenster in Prozent |
+| WLAN Umgebung | Anzahl der als fremd erkannten Scan-Einträge; normalisierte Liste als Attribut |
+| WLAN Stärkstes Fremdsignal | Größter interpretierbarer negativer Signalwert (dBm), sofern verfügbar |
 
 Zusätzliche Attribute enthalten – sofern von FRITZ!OS geliefert – unter anderem Kanalinformationen, erkannte Netzwerke, DFS-/Blockierungsinformationen, Messzeitpunkte sowie getrennte Sende- und Empfangswerte.
 
@@ -79,14 +82,33 @@ Nicht jedes Routermodell liefert Daten für alle Frequenzbänder oder Messwerte.
 
 Die Karte zeigt die Ergebnisse pro Router und Frequenzband oberhalb der bisherigen Diagramme an.
 
-- **Kanalempfehlung:** berücksichtigt ausschließlich Kanäle, die FRITZ!OS meldet, für die eine gültige Netzanzahl vorliegt und die ausdrücklich nicht als blockiert gemeldet sind (`blocked: false`). Gemeldete Störungen (`interference: true`) schließen einen Kandidaten aus. Ein Kanal mit ausdrücklich nicht gemeldeter Störung wird gegenüber einem Kanal mit unbekanntem Störungsstatus bevorzugt. Anschließend entscheidet die niedrigere mittlere Netzanzahl innerhalb des Abruffensters. Ein Kandidat benötigt mindestens drei aufeinanderfolgende gültige Abrufe. Blockierte, gestörte oder verschwundene Kandidaten werden sofort ausgeschlossen und müssen später erneut Beobachtungen sammeln. Bei Gleichstand wird der aktuelle Kanal bevorzugt; ansonsten erhält ein ausdrücklich nicht als DFS gekennzeichneter Kanal Vorrang, danach die kleinere Kanalnummer. DFS- und unbekannte Störungsinformationen werden angezeigt. Fehlen geeignete Daten, bleibt die Empfehlung unbekannt.
+- **Kanalempfehlung:** berücksichtigt ausschließlich Kanäle, die FRITZ!OS meldet, für die eine gültige Netzanzahl vorliegt und die ausdrücklich nicht als blockiert gemeldet sind (`blocked: false`). Gemeldete Störungen (`interference: true`) schließen einen Kandidaten aus. Ein Kanal mit ausdrücklich nicht gemeldeter Störung wird gegenüber einem Kanal mit unbekanntem Störungsstatus bevorzugt. Anschließend entscheidet die niedrigere mittlere Netzanzahl innerhalb des Abruffensters. Ein Kandidat benötigt mindestens drei aufeinanderfolgende gültige Abrufe. Blockierte, gestörte oder verschwundene Kandidaten werden sofort ausgeschlossen und müssen später erneut Beobachtungen sammeln. Bei Gleichstand kann seit v0.11.0 der unten beschriebene gemittelte Nachbarkanalfaktor als zusätzlicher Vergleich dienen. Ansonsten wird der aktuelle Kanal bevorzugt; danach erhält ein ausdrücklich nicht als DFS gekennzeichneter Kanal Vorrang, anschließend die kleinere Kanalnummer. DFS- und unbekannte Störungsinformationen werden angezeigt. Fehlen geeignete Daten, bleibt die Empfehlung unbekannt.
 - **Umgebungsindex:** berechnet aus der für den aktuellen Kanal gemeldeten Netzanzahl `n` nach `100 / (1 + n / 5)`. Bei null Netzen ergibt das 100 Punkte, bei fünf 50 Punkte, bei 15 25 Punkte. Der Skalierungsfaktor 5 ist eine bewusst gewählte Heuristik und keine physikalische Messgröße. Ein niedriger Wert zeigt viele gemeldete Netze an, nicht nachgewiesene Überlastung. Fehlt die Netzanzahl des aktuellen Kanals, wird kein Index ausgegeben.
 - **Auslastungshinweis:** nutzt den letzten gültigen AVM-TX- oder RX-Einzelwert pro Abruf. Bei hohen Einzelwerten zeigt er zunächst `Beobachtung` an, bei der eingestellten Zahl aufeinanderfolgender hoher Abrufe `Erhöht`. Standard: 80 % und drei Abrufe. Ein niedriger Abruf unterbricht die Folge. Ohne gültige Messwerte oder bekannten aktuellen Kanal ist der Zustand unbekannt.
 - **Durchschnitt und Spitzenwert:** je ein numerischer Sensor für TX- und RX-Durchschnitt sowie TX- und RX-Maximum der letzten gültigen Abrufe im konfigurierten Fenster. Diese Sensoren sind als Messwerte für Home-Assistant-Langzeitstatistiken klassifiziert. Sie beziehen sich auf abgefragte Einzelwerte, nicht alle Funkereignisse zwischen den Abfragen.
 
 Die Beobachtungsfenster werden im Arbeitsspeicher gehalten. Neustart, Neuladen, fehlgeschlagene Abrufe und Kanalwechsel beginnen ein neues Fenster. Fehlende Kanal- bzw. Airtime-Daten verwerfen die jeweilige Teilhistorie. Die Home-Assistant-Recorder-Historie bestehender Sensoren bleibt davon unberührt. Wiederholt gelieferte AVM-Werte zählen als Abrufe; sie sind nicht zwangsläufig unabhängige Messungen. `Erhöht` bedeutet daher nicht nachgewiesene ununterbrochene Überlastung.
 
-**Wichtig:** Die Bewertung verwendet die gemeldeten Netzanzahlen unverändert. Sie modelliert weder überlappende Nachbarkanäle noch gebündelte 40/80/160/320-MHz-Kanalbreiten, Signalstärke, Durchsatz oder regionale Kanalzulässigkeit. Die genaue Bedeutung der AVM-Felder und der getrennten Airtime-Kurven hängt vom FRITZ!OS-Modell bzw. der Firmware ab und ist nicht vollständig verifiziert. Die Empfehlung ist eine Orientierung, kein Nachweis für eine bessere Verbindung. Prüfe den Kanal und die Kanalbreite in der FRITZ!Box-Oberfläche. Die Integration verändert **keine** Router- oder WLAN-Einstellungen.
+**Wichtig:** Die Hauptbewertung und der Umgebungsindex verwenden weiterhin die gemeldeten Netzanzahlen. Das ergänzende Referenzmodell ist keine reale Überlappungs- oder Störungsmessung. Gebündelte 40/80/160/320-MHz-Kanäle, Signalstärke als Bewertungskriterium, Durchsatz und regionale Kanalzulässigkeit werden nicht modelliert. Die genaue Bedeutung der AVM-Felder und der getrennten Airtime-Kurven hängt vom FRITZ!OS-Modell bzw. der Firmware ab und ist nicht vollständig verifiziert. Die Empfehlung ist eine Orientierung, kein Nachweis für eine bessere Verbindung. Prüfe den Kanal und die Kanalbreite in der FRITZ!Box-Oberfläche. Die Integration verändert **keine** Router- oder WLAN-Einstellungen.
+
+## WLAN-Umgebung und Mesh-Vergleich (ab v0.11.0)
+
+Öffne in der Lovelace-Karte unter dem gewünschten Frequenzband den Abschnitt **WLAN-Umgebung**. Dort erscheint die Liste der von dieser FRITZ!Box als fremd gemeldeten Scan-Einträge. Sie ist nach Kanal und Signalbereich filterbar und nach Kanal, Name, dBm oder Prozent sortierbar. Der Mesh-Vergleich oberhalb der Router zeigt pro Gerät die Anzahl der Scan-Einträge und den stärksten verfügbaren negativen Signalwert; diese Werte werden nicht über mehrere Mesh-Knoten aufsummiert, da derselbe Access Point mehrfach erkannt werden kann.
+
+Die Scan-Liste stammt aus `scanlist` (innerhalb oder neben `environment.data`). Es werden nur Einträge ausgewertet, deren `isEnvNet` ausdrücklich wahr ist und deren `bandId` zum Frequenzband passt. Die Anzahl bezeichnet Scan-Einträge, nicht eindeutig deduplizierte Access Points. Fehlende/ungültige Listen bleiben unbekannt; eine gültige leere Liste liefert null Einträge. Unvollständig klassifizierbare Einträge und fehlende Kanalangaben werden als Teildaten behandelt.
+
+Der aktuelle Parser nutzt vorsichtige Formatvarianten:
+- SSID: `ssid`, `SSID`, `networkName`; ein separat gemeldeter `name` wird als Name, nicht als gesicherte SSID angezeigt.
+- Kanal: `channel`, `primaryChannel`, `channelNumber`, `chan` als einzelne positive Kanalnummer. Kanalbreite wird nur aus eindeutigen MHz-Angaben akzeptiert.
+- Signal: plausible negative Werte aus RSSI-/dBm-Feldern werden vorläufig als dBm interpretiert. Explizit bezeichnete Prozentwerte bleiben in Prozent. Positive RSSI-Werte ohne eindeutig bezeichnete Einheit werden nicht umgerechnet. Widersprüchliche gültige Aliaswerte bleiben unbekannt.
+
+Die konkreten Feldnamen und Signaldefinitionen sind wegen des undokumentierten FRITZ!OS-Formats **noch nicht anhand echter Scan-Antworten verifiziert**. Ein fehlender Wert erscheint als Strich, nicht als 0 dBm. Der Signalfilter ab −70 dBm ist ein frei gewählter Orientierungsfilter, kein Störungs- oder Qualitätsgrenzwert.
+
+### Referenzmodell für mögliche Kanalüberlappungen
+
+Im 2,4-GHz-Band liegen die Kanalmitten der Kanäle 1–13 jeweils 5 MHz auseinander ([AVM-Handbuch, WLAN-Technik](https://avm.de/fileadmin/user_upload/DE/Handbuecher/FRITZ_Box/4020_man_de.pdf#page=81)). Die Karte zeigt für die von FRITZ!OS gemeldeten Kanäle zwei Balkenanteile: Scan-Einträge mit identischem Primärkanal und Einträge, deren Primärkanal bei idealisierten 20-MHz-Intervallen überlappen würde (Abstand 1–3 Kanäle). Unbekannte Kanäle und Kanal 14 sind vom Modell ausgeschlossen. Bei Teildaten zählt die Darstellung nur bekannte Kanäle. Das Modell bildet weder Funkmasken noch reale Kanalbreiten oder Störungen ab. Für 5/6 GHz wird kein Überlappungsmodell angezeigt.
+
+Bei gleicher gemittelter Netzanzahl und gleichem Störungsstatus kann eine geringere gewichtete Anzahl überlappender Nachbarkanäle die Empfehlung beeinflussen. Die Gewichte betragen bei einem Kanal Abstand 0,75, bei zwei Kanälen 0,5 und bei drei Kanälen 0,25. Gleiche Primärkanäle werden in diesem Zusatzwert nicht erneut gezählt. Der Faktor wird über das vorhandene Abruffenster gemittelt und nur bei mindestens drei aufeinanderfolgenden geeigneten Abrufen aller verglichenen Kandidaten berücksichtigt. Voraussetzungen sind eine vollständige klassifizierbare Scan-Liste auf Kanälen 1–13 und explizit gemeldete 20 MHz für den aktuellen Kanal und jeden Fremdnetz-Eintrag. Bei fehlenden Angaben, breiteren Kanälen oder ungültigen/gesperrten Kandidaten greift die bisherige Empfehlungslogik, ohne fehlende Werte als null zu behandeln. Diese Heuristik ersetzt keine Funkmessung und führt keine Kanaländerung aus.
 
 ## Diagnose und Datenqualität
 
@@ -127,7 +149,7 @@ type: custom:fritzbox-wlan-card
 title: FRITZ!Box WLAN-Kanalbelegung
 ```
 
-Die Karte erkennt die Router anhand der Attribute der Integration-Sensoren automatisch. Sie zeigt die verfügbaren Frequenzbänder, Kanalbelegung, Kanalbreite, Fremdnetze und – sofern vorhanden – Airtime-Messwerte. Sie zeigt zusätzlich Kanalempfehlung, Umgebungsindex, Auslastungshinweis und das gleitende TX-/RX-Fenster mit Durchschnitt und Spitze an. Bei einem schmalen Dashboard passen sich die Spalten an die Kartenbreite an. Nach dem Update kann ein Neuladen des Browsers erforderlich sein.
+Die Karte erkennt die Router anhand der Attribute der Integration-Sensoren automatisch. Sie zeigt die verfügbaren Frequenzbänder, Kanalbelegung, Kanalbreite, Fremdnetze und – sofern vorhanden – Airtime-Messwerte. Sie zeigt zusätzlich Kanalempfehlung, Umgebungsindex, Auslastungshinweis, das gleitende TX-/RX-Fenster mit Durchschnitt und Spitze sowie die aufklappbare WLAN-Umgebungsliste an. Bei einem schmalen Dashboard passen sich die Spalten an die Kartenbreite an. Nach dem Update kann ein Neuladen des Browsers erforderlich sein.
 
 ## Verlaufsdiagramme
 
@@ -204,18 +226,20 @@ Bei Problemen unter **Einstellungen → System → Protokolle** nach Einträgen 
 
 ## Datenschutz und Sicherheit
 
+Die neue normalisierte Scan-Liste enthält keine MAC-Adressen. SSIDs und eventuell identifizierende gemeldete Namen sind dennoch in den Live-Entitätsattributen sichtbar; bestehende Rohdatenattribute bleiben aus Kompatibilitätsgründen erhalten. Ab v0.11.0 sind detaillierte Netzwerkliste- und Überlappungsattribute ausdrücklich von der Recorder-Aufzeichnung ausgeschlossen; numerische Sensorwerte bleiben für Verlauf und Statistik erhalten. Bereits früher aufgezeichnete Daten werden nicht gelöscht. Teile keine unbereinigten Scan-Daten, Screenshots oder Home-Assistant-Exporte öffentlich.
+
 Die Zugangsdaten werden als Daten des Home-Assistant-Konfigurationseintrags gespeichert. Verwende ein eigenes FRITZ!Box-Benutzerkonto mit den benötigten, möglichst eingeschränkten Berechtigungen. Teile keine Konfigurationsdateien oder Protokolle, die Zugangsdaten oder Session-IDs enthalten.
 
 ## Entwicklung und Tests
 
-Die Python-Regressionstests für die Bewertungslogik laufen ohne Home-Assistant-Installation:
+Die Python-Regressionstests für die Bewertungslogik und Scan-Normalisierung laufen mit synthetischen Testdaten ohne Home-Assistant-Installation:
 
 ```sh
 python -m unittest discover -s tests -v
 node --test tests/test_card.cjs
 ```
 
-Der JavaScript-Test prüft die Karte mit simulierten Zuständen (kein Browser-/Home-Assistant-Systemtest). Beide Tests sowie Syntax- und Strukturprüfungen laufen im GitHub-Actions-Workflow. Ein Praxistest des Optionsdialogs, der Benachrichtigungen und der Messwerte an echter FRITZ!Box-Hardware mit Home Assistant bleibt erforderlich. Die Tests simulieren Abrufe, Benachrichtigungsaktionen und Sensorzustände und benötigen keine Home-Assistant-Installation.
+Der JavaScript-Test prüft die Karte mit simulierten Zuständen (kein Browser-/Home-Assistant-Systemtest). Beide Tests sowie Syntax- und Strukturprüfungen laufen im GitHub-Actions-Workflow. Ein Praxistest der Scan-Feldzuordnung, des Optionsdialogs, der Benachrichtigungen und der Messwerte an echter FRITZ!Box-Hardware mit Home Assistant bleibt erforderlich. Die Tests simulieren Abrufe, Benachrichtigungsaktionen und Sensorzustände und benötigen keine Home-Assistant-Installation.
 
 ## Entwicklung und Fehler melden
 

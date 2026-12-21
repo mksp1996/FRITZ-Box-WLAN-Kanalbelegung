@@ -4,6 +4,7 @@ from statistics import mean
 
 from .analysis import analyze_channels, airtime_warning, eligible_channels
 from .data import BANDS, _airtime_samples, _band_data, _used_channel
+from .environment import scan_band
 
 
 class BandMonitor:
@@ -14,10 +15,11 @@ class BandMonitor:
     def reset(self):
         self.current_channel = None
         self.channel_counts = {}
+        self.overlap_history = {}
         self.airtime = deque(maxlen=self.settings.window_polls)
         self.high_polls = 0
 
-    def update(self, band):
+    def update(self, band, scan=None):
         current = _used_channel(band)
         if current != self.current_channel:
             self.reset()
@@ -36,7 +38,28 @@ class BandMonitor:
             channel: mean(counts) for channel, counts in self.channel_counts.items()
             if len(counts) >= 3
         }
-        analysis = analyze_channels(band, current, means)
+        # Only comparable, complete 20 MHz scan lists can affect a tie.
+        weights = {
+            row["channel"]: row["adjacent_weight"]
+            for row in (scan or {}).get("overlap_channels", [])
+        }
+        if not (scan and scan["overlap_model_ready"] and eligible.keys() <= weights.keys()):
+            self.overlap_history.clear()
+        else:
+            for channel in self.overlap_history.keys() - eligible.keys():
+                del self.overlap_history[channel]
+            for channel in eligible:
+                history = self.overlap_history.setdefault(
+                    channel, deque(maxlen=self.settings.window_polls)
+                )
+                history.append(weights[channel])
+        overlap_means = {
+            channel: mean(values) for channel, values in self.overlap_history.items()
+            if len(values) >= 3
+        }
+        analysis = analyze_channels(band, current, means, overlap_means)
+        if scan is not None:
+            analysis.update(scan)
         recommendation = analysis["recommended_channel"]
         analysis["recommended_observations"] = (
             len(self.channel_counts[recommendation]) if recommendation is not None else 0
@@ -86,4 +109,7 @@ class RouterMonitor:
             monitor.reset()
 
     def update(self, data):
-        return {key: monitor.update(_band_data(data, key)) for key, monitor in self.bands.items()}
+        return {
+            key: monitor.update(_band_data(data, key), scan_band(data, key))
+            for key, monitor in self.bands.items()
+        }

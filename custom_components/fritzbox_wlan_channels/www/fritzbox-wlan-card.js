@@ -1,10 +1,22 @@
 /* FRITZ!Box WLAN custom Lovelace card - no third-party frontend dependencies. */
-const CARD_VERSION = "0.10.0";
+const CARD_VERSION = "0.11.0";
 
 class FritzboxWlanCard extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
+    this._scanFilters = new Map();
+    this._scanOpen = new Set();
+    this.shadowRoot.addEventListener?.("change", event => {
+      const {scanKey, filter} = event.target?.dataset || {};
+      if (!scanKey || !["channel","signal","sort"].includes(filter)) return;
+      const previous = this._scanFilters.get(scanKey) || {channel:"all",signal:"all",sort:"dbm"};
+      this._scanFilters.set(scanKey, {...previous, [filter]: event.target.value});
+      for (const wrap of this.shadowRoot.querySelectorAll("div.scan-table-wrap[data-scan-key]")) {
+        if (wrap.dataset.scanKey === scanKey) wrap.scrollTop = 0;
+      }
+      this._render();
+    });
     this._hass = null;
     this._config = { title: "FRITZ!Box WLAN-Kanalbelegung" };
   }
@@ -15,7 +27,16 @@ class FritzboxWlanCard extends HTMLElement {
   }
 
   set hass(hass) {
+    const previous = this._hass?.states;
+    const next = hass?.states;
     this._hass = hass;
+    // Ignore unrelated HA state updates so browsing the scan list stays smooth.
+    const relevant = state => state?.attributes?.router_host && state.attributes.frequency_band;
+    if (previous && next) {
+      const changed = Object.entries(next).some(([id,state]) => (relevant(state) || relevant(previous[id])) && previous[id] !== state)
+        || Object.entries(previous).some(([id,state])=>relevant(state) && !(id in next));
+      if (!changed) return;
+    }
     this._render();
   }
 
@@ -40,7 +61,7 @@ class FritzboxWlanCard extends HTMLElement {
       if (a.connection_ok === false) router.connectionError = true;
       if (Array.isArray(a.channels)) Object.assign(band, { entityId, state, attributes: a });
       if (Array.isArray(a.airtime_samples)) band.airtime = { entityId, state, attributes: a };
-      if (["recommended_channel", "current_index", "airtime_warning", "tx_average", "rx_average", "tx_peak", "rx_peak"].includes(a.analysis_metric)) {
+      if (["recommended_channel", "current_index", "airtime_warning", "tx_average", "rx_average", "tx_peak", "rx_peak", "scan_count", "strongest_signal_dbm"].includes(a.analysis_metric)) {
         (band.analysis ||= {})[a.analysis_metric] = state;
       }
     }
@@ -119,6 +140,9 @@ class FritzboxWlanCard extends HTMLElement {
       if (info.recommended_mean_network_count != null) {
         details.push(`Ø ${this._esc(info.recommended_mean_network_count)} Netze aus ${this._esc(info.recommended_observations)} Abrufen`);
       }
+      if (info.overlap_considered === true && info.recommended_adjacent_weight != null) {
+        details.push(`20-MHz-Modell bei Gleichstand: Ø ${this._esc(info.recommended_adjacent_weight)} Nachbarkanalfaktor`);
+      }
       if (info.recommended_network_count != null) details.push(`zuletzt ${this._esc(info.recommended_network_count)} gemeldete Netze`);
       if (info.recommended_dfs === true) details.push("DFS gemeldet");
       else if (info.recommended_dfs == null) details.push("DFS-Status unbekannt");
@@ -154,8 +178,108 @@ class FritzboxWlanCard extends HTMLElement {
     </div>`;
   }
 
+  _scanRows(networks, filters) {
+    const rows = (Array.isArray(networks) ? networks : []).filter(n => n && typeof n === "object").map(n => ({
+      ssid: typeof n.ssid === "string" ? n.ssid : null,
+      reported_name: typeof n.reported_name === "string" ? n.reported_name : null,
+      channel: Number.isInteger(n.channel) && n.channel > 0 && n.channel <= 233 ? n.channel : null,
+      width_mhz: [20, 40, 80, 160, 320].includes(n.width_mhz) ? n.width_mhz : null,
+      signal_dbm: typeof n.signal_dbm === "number" && n.signal_dbm >= -120 && n.signal_dbm < 0 ? n.signal_dbm : null,
+      signal_percent: typeof n.signal_percent === "number" && n.signal_percent >= 0 && n.signal_percent <= 100 ? n.signal_percent : null,
+    }));
+    const name = n => n.ssid ?? n.reported_name ?? "";
+    const filtered = rows.filter(n => {
+      if (filters.channel === "unknown" && n.channel !== null) return false;
+      if (filters.channel !== "all" && filters.channel !== "unknown" && String(n.channel) !== filters.channel) return false;
+      if (filters.signal === "strong" && !(n.signal_dbm !== null && n.signal_dbm >= -70)) return false;
+      if (filters.signal === "weak" && !(n.signal_dbm !== null && n.signal_dbm < -70)) return false;
+      if (filters.signal === "percent" && n.signal_percent === null) return false;
+      if (filters.signal === "unknown" && (n.signal_dbm !== null || n.signal_percent !== null)) return false;
+      return true;
+    });
+    const byName = (a,b) => name(a).localeCompare(name(b), "de");
+    const byChannel = (a,b) => (a.channel ?? Infinity) - (b.channel ?? Infinity) || byName(a,b);
+    const byDbm = (a,b) => (b.signal_dbm ?? -Infinity) - (a.signal_dbm ?? -Infinity) || byChannel(a,b);
+    const byPercent = (a,b) => (b.signal_percent ?? -Infinity) - (a.signal_percent ?? -Infinity) || byChannel(a,b);
+    filtered.sort(filters.sort === "name" ? (a,b) => byName(a,b) || byChannel(a,b)
+      : filters.sort === "channel" ? byChannel : filters.sort === "percent" ? byPercent : byDbm);
+    return { rows, filtered };
+  }
+
+  _scanSummary(scan) {
+    if (!this._usable(scan)) return null;
+    const a = scan.attributes || {};
+    const count = a.scan_count;
+    if (!Number.isInteger(count) || count < 0) return null;
+    const strongest = a.strongest_signal_dbm;
+    return {
+      count, complete: a.scan_complete === true,
+      strongest: typeof strongest === "number" && strongest >= -120 && strongest < 0 ? strongest : null,
+      attrs: a
+    };
+  }
+
+  _overlap(scan, bandKey) {
+    if (bandKey !== "24ghz") return "";
+    const a = scan.attrs;
+    const rows = (Array.isArray(a.overlap_channels) ? a.overlap_channels : []).filter(c =>
+      c && Number.isInteger(c.channel) && c.channel >= 1 && c.channel <= 13 &&
+      Number.isInteger(c.same_channel) && c.same_channel >= 0 &&
+      Number.isInteger(c.adjacent_networks) && c.adjacent_networks >= 0);
+    if (!rows.length) return '<div class="scan-note">20-MHz-Referenzmodell: keine geeigneten Kanaldaten.</div>';
+    const max = Math.max(1, ...rows.map(c => c.same_channel + c.adjacent_networks));
+    const list = rows.map(c => `<div class="overlap-row ${c.channel === a.scan_current_channel ? "overlap-current" : ""}">
+      <span>K${c.channel}</span><div class="overlap-track" aria-hidden="true"><i class="overlap-same" style="width:${100*c.same_channel/max}%"></i><i class="overlap-near" style="width:${100*c.adjacent_networks/max}%"></i></div>
+      <span>${c.same_channel} / ${c.adjacent_networks}</span></div>`).join("");
+    return `<div class="overlap"><h4>20-MHz-Referenzmodell · 2,4 GHz</h4>
+      <div class="scan-note">${this._esc(a.overlap_known_count ?? "–")}/${scan.count} Scan-Einträge auf Kanälen 1–13. Keine Messung realer Überlappung.${scan.complete ? "" : " Teildaten."}</div>
+      <div class="overlap-legend"><span><i class="swatch overlap-same"></i>Gleicher Kanal</span><span><i class="swatch overlap-near"></i>Nachbarkanäle</span></div>
+      ${list}</div>`;
+  }
+
+  _environment(band, host, bandKey) {
+    const state = band?.analysis?.scan_count;
+    if (!state) return "";
+    const summary = this._scanSummary(state);
+    if (!summary) return '<div class="scan-note">WLAN-Umgebung: Scan-Daten nicht verfügbar.</div>';
+    const key = JSON.stringify([host, bandKey]);
+    const escapedKey = this._esc(key);
+    const filters = this._scanFilters.get(key) || {channel:"all",signal:"all",sort:"dbm"};
+    const {rows, filtered} = this._scanRows(summary.attrs.scan_networks, filters);
+    const channels = [...new Set(rows.map(n=>n.channel).filter(c=>c!==null))].sort((a,b)=>a-b);
+    if (filters.channel !== "all" && filters.channel !== "unknown" && !channels.includes(Number(filters.channel))) channels.push(Number(filters.channel));
+    const options = (values, selected) => values.map(([value,label]) =>
+      `<option value="${this._esc(value)}"${String(value) === selected ? " selected" : ""}>${this._esc(label)}</option>`).join("");
+    const select = (name, label, values) => `<label class="scan-control">${label}<select data-scan-key="${escapedKey}" data-filter="${name}">${options(values,filters[name])}</select></label>`;
+    const body = filtered.map(n => {
+      const name = n.ssid === "" ? "Versteckte SSID" : n.ssid ?? (n.reported_name ? `${n.reported_name} (Name)` : "SSID unbekannt");
+      const signal = [n.signal_dbm === null ? null : `${this._esc(n.signal_dbm)} dBm`, n.signal_percent === null ? null : `${this._esc(n.signal_percent)} %`].filter(v=>v!==null).join(" / ") || "–";
+      return `<tr><td class="network-name">${this._esc(name)}</td><td>${this._esc(n.channel ?? "–")}</td><td>${n.width_mhz === null ? "–" : `${n.width_mhz} MHz`}</td><td>${signal}</td></tr>`;
+    }).join("");
+    return `<details class="scan-details" data-scan-key="${escapedKey}"${this._scanOpen.has(key) ? " open" : ""}>
+      <summary>WLAN-Umgebung · ${summary.count} Einträge${summary.complete ? "" : " (Teildaten)"}</summary>
+      <div class="scan-note">${this._esc(summary.attrs.scan_channel_count ?? "–")}/${summary.count} mit Kanal · ${this._esc(summary.attrs.scan_dbm_count ?? "–")}/${summary.count} mit dBm-Wert${summary.strongest === null ? "" : ` · stärkster Wert: ${summary.strongest} dBm`}</div>
+      ${this._overlap(summary,bandKey)}
+      <div class="scan-filters">
+        ${select("channel","Kanal",[["all","Alle"],...channels.map(c=>[c,`Kanal ${c}`]),["unknown","Unbekannt"]])}
+        ${select("signal","Signal",[["all","Alle"],["strong","Ab −70 dBm"],["weak","Unter −70 dBm"],["percent","Prozentwerte"],["unknown","Unbekannt"]])}
+        ${select("sort","Sortieren nach",[["dbm","Signal (dBm)"],["percent","Signal (%)"],["channel","Kanal"],["name","Name"]])}
+      </div>
+      <div class="scan-note">${filtered.length} von ${rows.length} Einträgen · dBm aus negativen AVM-Werten interpretiert; Prozentwerte werden nicht umgerechnet</div>
+      ${filtered.length ? `<div class="scan-table-wrap" data-scan-key="${escapedKey}"><table class="scan-table"><thead><tr><th>SSID / Name</th><th>Kanal</th><th>Breite</th><th>Signal</th></tr></thead><tbody>${body}</tbody></table></div>` : '<div class="scan-note">Keine passenden Scan-Einträge.</div>'}
+    </details>`;
+  }
+
   _render() {
     if (!this.shadowRoot || !this._hass) return;
+    // Keep details and filter focus stable across HA state updates.
+    for (const details of this.shadowRoot.querySelectorAll?.("details[data-scan-key]") || []) {
+      if (details.open) this._scanOpen.add(details.dataset.scanKey);
+      else this._scanOpen.delete(details.dataset.scanKey);
+    }
+    const focus = this.shadowRoot.activeElement?.dataset;
+    const scroll = new Map(Array.from(this.shadowRoot.querySelectorAll?.("div.scan-table-wrap[data-scan-key]") || [])
+      .map(wrap=>[wrap.dataset.scanKey,[wrap.scrollTop,wrap.scrollLeft]]));
     const routers = this._discoverRouters();
     const labels = [["24ghz", "2,4 GHz"], ["5ghz", "5 GHz"], ["6ghz", "6 GHz"]];
     const comparison = routers.length ? `
@@ -164,14 +288,17 @@ class FritzboxWlanCard extends HTMLElement {
         <div class="comparison-bands">${labels.map(([key, label]) => {
           const rows = routers.map(router => {
             const band = router.bands[key];
-            if (!this._usable(band?.state)) return `<div class="compare-row unavailable"><span class="compare-router">${this._esc(router.host)}</span><span>Keine Daten</span></div>`;
-            const a = band.attributes || {};
-            const current = a.current_channel ?? band.state?.state ?? "–";
+            const scanState = band?.analysis?.scan_count;
+            const scan = this._scanSummary(scanState);
+            if (!this._usable(band?.state) && !scan) return `<div class="compare-row unavailable"><span class="compare-router">${this._esc(router.host)}</span><span>Keine Daten</span></div>`;
+            const a = this._usable(band?.state) ? band.attributes || {} : {};
+            const current = a.current_channel ?? (this._usable(band?.state) ? band.state.state : "–");
             const width = a.channel_width_mhz ? `${a.channel_width_mhz} MHz` : "–";
             const samples = this._usable(band.airtime?.state) ? band.airtime.attributes.airtime_samples : [];
             const latest = samples.length ? `${Number(samples[samples.length - 1].total_percent).toFixed(1)}%` : "–";
-            const foreign = a.foreign_network_count ?? "–";
-            return `<div class="compare-row"><span class="compare-router">${this._esc(router.host)}</span><span>Kanal <b>${this._esc(current)}</b></span><span><b>${this._esc(width)}</b></span><span>Funk <b>${this._esc(latest)}</b></span><span>Fremd <b>${this._esc(foreign)}</b></span></div>`;
+            const foreign = scanState ? scan?.count ?? "–" : a.foreign_network_count ?? "–";
+            const signal = scan?.strongest == null ? "–" : `${scan.strongest} dBm`;
+            return `<div class="compare-row"><span class="compare-router">${this._esc(router.host)}</span><span>Kanal <b>${this._esc(current)}</b></span><span><b>${this._esc(width)}</b></span><span>Funk <b>${this._esc(latest)}</b></span><span>Fremd <b>${this._esc(foreign)}${scan && !scan.complete ? " (Teil)" : ""}</b></span>${scanState ? `<span>Stärkstes Signal <b>${this._esc(signal)}</b></span>` : ""}</div>`;
           }).join("");
           return `<article class="compare-band"><h3>${label}</h3>${rows}</article>`;
         }).join("")}</div>
@@ -182,7 +309,7 @@ class FritzboxWlanCard extends HTMLElement {
         <div class="router-head"><div><div class="router-title">${this._esc(router.host)}</div><div class="sub">FRITZ!Box / Mesh-Knoten · ${router.connectionError ? "Verbindung gestört" : Object.values(router.bands).some(band => this._usable(band.state)) ? "Letzter Abruf erfolgreich" : "Keine aktuellen Kanaldaten"}</div></div><span class="dot ${router.connectionError ? "error" : Object.values(router.bands).some(band => this._usable(band.state)) ? "" : "unknown"}"></span></div>
         <div class="bands">${labels.map(([key, label]) => {
           const band = router.bands[key];
-          return `<article class="band"><div class="band-head"><h3>${label}</h3>${this._usable(band?.state) ? `<span class="pill">${this._esc(band.attributes.channel_width_mhz ? `${band.attributes.channel_width_mhz} MHz` : "Band erkannt")}</span>` : `<span class="pill muted">Nicht verfügbar</span>`}</div>${this._analysis(band)}${this._chart(band, label)}${this._airtimeChart(band)}</article>`;
+          return `<article class="band"><div class="band-head"><h3>${label}</h3>${this._usable(band?.state) ? `<span class="pill">${this._esc(band.attributes.channel_width_mhz ? `${band.attributes.channel_width_mhz} MHz` : "Band erkannt")}</span>` : `<span class="pill muted">Nicht verfügbar</span>`}</div>${this._analysis(band)}${this._chart(band, label)}${this._airtimeChart(band)}${this._environment(band, router.host, key)}</article>`;
         }).join("")}</div>
       </section>`).join("") : `<div class="empty global">Noch keine FRITZ!Box-Kanaldaten gefunden. Prüfe, ob die Integration geladen ist und die Kanal-Sensoren Attribute wie <code>router_host</code> und <code>channels</code> besitzen.</div>`;
 
@@ -208,9 +335,34 @@ class FritzboxWlanCard extends HTMLElement {
         .empty{padding:20px 8px;text-align:center;color:var(--secondary-text-color);font-size:.85rem}.global{padding:28px 12px}
         .analysis{display:grid;gap:8px;margin:10px 0 14px;padding:10px;border-radius:8px;background:var(--secondary-background-color);font-size:.77rem;overflow-wrap:anywhere}
         .analysis-item{display:flex;flex-direction:column;gap:3px;color:var(--secondary-text-color)}.analysis-item b{font-size:.9rem;color:var(--primary-text-color)}.analysis-label{font-weight:600}.analysis-item.high b{color:var(--warning-color,#e69500)}
+        .scan-details{border:1px solid var(--divider-color);border-radius:8px;margin-top:12px;padding:8px;font-size:.78rem}
+        .scan-details summary{cursor:pointer;font-weight:600;line-height:1.6;overflow-wrap:anywhere}
+        .scan-note{color:var(--secondary-text-color);font-size:.72rem;margin:6px 0;overflow-wrap:anywhere}
+        .scan-filters{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,105px),1fr));gap:6px;margin:10px 0}
+        .scan-control{display:flex;flex-direction:column;gap:4px;min-width:0;color:var(--secondary-text-color)}
+        .scan-control select{box-sizing:border-box;width:100%;min-width:0;font:inherit;color:var(--primary-text-color);background:var(--card-background-color);border:1px solid var(--divider-color);border-radius:5px;padding:5px}
+        .scan-table-wrap{overflow:auto;max-height:320px}.scan-table{border-collapse:collapse;width:100%;font-size:.72rem;text-align:left}
+        .scan-table th,.scan-table td{padding:7px 5px;border-bottom:1px solid var(--divider-color);vertical-align:top;white-space:nowrap}
+        .scan-table th{position:sticky;top:0;background:var(--card-background-color);z-index:1}.scan-table .network-name{white-space:normal;overflow-wrap:anywhere;min-width:70px}
+        .overlap{margin-top:10px}.overlap h4{font-size:.78rem;margin:0 0 4px}.overlap-legend{display:flex;flex-wrap:wrap;gap:6px 10px;font-size:.68rem;color:var(--secondary-text-color);margin:7px 0}
+        .swatch{display:inline-block;width:10px;height:7px;margin-right:4px;border-radius:2px}.overlap-same{background:var(--info-color,#42a5f5)}.overlap-near{background:var(--warning-color,#ffb300)}
+        .overlap-row{display:grid;grid-template-columns:25px minmax(0,1fr) 45px;align-items:center;gap:6px;font-size:.7rem;padding:3px 0;font-variant-numeric:tabular-nums}
+        .overlap-current{font-weight:700;color:var(--primary-text-color)}.overlap-track{display:flex;height:8px;background:var(--divider-color);border-radius:2px;overflow:hidden}.overlap-track i{height:100%;flex:none}
         @media(max-width:600px){ha-card{padding:12px}.bands,.comparison-bands{grid-template-columns:1fr}.bands{padding:8px}.stats{gap:6px 12px}}
       </style>
       <ha-card><div class="main-title">${this._esc(this._config.title)}</div>${content}</ha-card>`;
+    for (const wrap of this.shadowRoot.querySelectorAll?.("div.scan-table-wrap[data-scan-key]") || []) {
+      const position = scroll.get(wrap.dataset.scanKey);
+      if (position) [wrap.scrollTop, wrap.scrollLeft] = position;
+    }
+    if (focus?.scanKey && focus?.filter) {
+      for (const select of this.shadowRoot.querySelectorAll?.("select[data-scan-key]") || []) {
+        if (select.dataset.scanKey === focus.scanKey && select.dataset.filter === focus.filter) {
+          select.focus({preventScroll:true});
+          break;
+        }
+      }
+    }
   }
 }
 

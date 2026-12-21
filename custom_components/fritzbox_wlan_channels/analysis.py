@@ -50,7 +50,7 @@ def eligible_channels(band):
     }
 
 
-def analyze_channels(band, current_channel, mean_counts=None):
+def analyze_channels(band, current_channel, mean_counts=None, overlap_means=None):
     """Rank the reported individual channels, not full bonded configurations.
 
     No channel is proposed if its blocking status or count is unknown.
@@ -63,6 +63,8 @@ def analyze_channels(band, current_channel, mean_counts=None):
         "current_network_count": None,
         "recommended_network_count": None,
         "recommended_mean_network_count": None,
+        "overlap_considered": False,
+        "recommended_adjacent_weight": None,
         "recommended_dfs": None,
         "recommended_interference": None,
         "candidate_count": 0,
@@ -80,8 +82,13 @@ def analyze_channels(band, current_channel, mean_counts=None):
         # A monotonic heuristic, not a radio measurement or probability.
         result["current_index"] = round(100 / (1 + count / INDEX_SCALE), 1)
 
+    eligible = eligible_channels(band)
+    ranked_channels = {number for number in eligible if mean_counts is None or number in mean_counts}
+    # All ranked candidates must have comparable overlap observations.
+    use_overlap = bool(ranked_channels and overlap_means is not None and ranked_channels <= overlap_means.keys())
+    result["overlap_considered"] = use_overlap
     candidates = []
-    for number, entry in eligible_channels(band).items():
+    for number, entry in eligible.items():
         count = nonnegative_integer(entry.get("envApCount"))
         if mean_counts is not None and number not in mean_counts:
             continue
@@ -91,6 +98,7 @@ def analyze_channels(band, current_channel, mean_counts=None):
         rank = (
             entry.get("interference") is not False,
             mean_count,
+            overlap_means[number] if use_overlap else 0,
             number != current_channel,
             entry.get("dfs") is not False,
             number,
@@ -107,6 +115,7 @@ def analyze_channels(band, current_channel, mean_counts=None):
         recommended_channel=number,
         recommended_network_count=count,
         recommended_mean_network_count=round(mean_counts[number], 2) if mean_counts is not None else None,
+        recommended_adjacent_weight=round(overlap_means[number], 2) if use_overlap else None,
         recommended_dfs=entry.get("dfs") if type(entry.get("dfs")) is bool else None,
         recommended_interference=(
             entry.get("interference") if type(entry.get("interference")) is bool else None

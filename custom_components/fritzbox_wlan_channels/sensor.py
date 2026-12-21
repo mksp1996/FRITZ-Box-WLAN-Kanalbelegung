@@ -40,6 +40,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             ("rx_average", "Empfangen Durchschnitt"),
             ("tx_peak", "Senden Spitzenwert"),
             ("rx_peak", "Empfangen Spitzenwert"),
+            ("scan_count", "Umgebung"),
+            ("strongest_signal_dbm", "Stärkstes Fremdsignal"),
         ):
             entities.append(FritzBoxAnalysisSensor(
                 coordinator, entry, band_key, label, metric, suffix
@@ -79,6 +81,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
 
 class _FritzBoxEntity(CoordinatorEntity, SensorEntity):
     _attr_icon = "mdi:wifi"
+    # Network lists are useful live but can contain SSIDs and MACs. Retain the
+    # numeric state history, not repeated detailed scan lists in Recorder.
+    _unrecorded_attributes = frozenset({
+        "foreign_networks", "networks", "scan_networks", "overlap_channels"
+    })
 
     def __init__(self, coordinator, entry: ConfigEntry, band_key: str, label: str, suffix: str):
         super().__init__(coordinator)
@@ -160,9 +167,18 @@ class FritzBoxAnalysisSensor(_FritzBoxEntity):
             "recommended_channel": "mdi:wifi-check",
             "current_index": "mdi:chart-line",
             "airtime_warning": "mdi:alert-circle-outline",
+            "scan_count": "mdi:wifi-marker",
+            "strongest_signal_dbm": "mdi:wifi-strength-3",
         }.get(metric, "mdi:chart-areaspline")
         if metric == "current_index" or metric in ("tx_average", "rx_average", "tx_peak", "rx_peak"):
             self._attr_native_unit_of_measurement = "Punkte" if metric == "current_index" else "%"
+            self._attr_state_class = "measurement"
+            self._attr_suggested_display_precision = 1
+        elif metric == "scan_count":
+            self._attr_native_unit_of_measurement = "Einträge"
+            self._attr_state_class = "measurement"
+        elif metric == "strongest_signal_dbm":
+            self._attr_native_unit_of_measurement = "dBm"
             self._attr_state_class = "measurement"
             self._attr_suggested_display_precision = 1
 
@@ -197,11 +213,23 @@ class FritzBoxAnalysisSensor(_FritzBoxEntity):
                 "recommended_network_count", "recommended_mean_network_count",
                 "recommended_dfs", "recommended_interference", "candidate_count", "reason",
                 "recommended_observations", "window_polls", "min_recommendation_polls",
+                "overlap_considered", "recommended_adjacent_weight",
             )})
         elif self.metric == "current_index":
             attrs["index_source"] = "envApCount"
             attrs["index_note"] = "Heuristischer Index (0–100 Punkte), keine WLAN-Qualitätsmessung"
             attrs["current_network_count"] = snapshot.get("current_network_count")
+        elif self.metric == "scan_count":
+            attrs.update({key: snapshot.get(key) for key in (
+                "scan_count", "scan_networks", "scan_channel_count", "scan_dbm_count",
+                "scan_percent_count", "strongest_signal_dbm", "scan_complete",
+                "overlap_channels", "overlap_known_count", "overlap_model_ready",
+                "scan_current_channel",
+            )})
+        elif self.metric == "strongest_signal_dbm":
+            attrs["scan_dbm_count"] = snapshot.get("scan_dbm_count")
+            attrs["scan_count"] = snapshot.get("scan_count")
+            attrs["signal_note"] = "Stärkster interpretierbarer negativer AVM-Signalwert; Einheit dBm nicht am Gerät verifiziert"
         else:
             attrs.update({key: snapshot.get(key) for key in (
                 "airtime_observations", "window_polls", "scan_interval"
