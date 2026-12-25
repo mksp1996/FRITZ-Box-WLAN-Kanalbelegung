@@ -1,5 +1,8 @@
 /* FRITZ!Box WLAN custom Lovelace card - no third-party frontend dependencies. */
-const CARD_VERSION = "0.12.0";
+const CARD_VERSION = "0.13.0";
+const DIAGNOSIS_STATES = ["Auffällig", "Beobachten", "Unauffällig", "Nicht bewertbar"];
+const MESH_DIFFERENCE = 30;
+const CHANNEL_CHANGE_REVIEW = 3;
 const HISTORY_HOUR = 3600;
 const HISTORY_METRICS = [["tx", "Senden", "%"], ["rx", "Empfangen", "%"], ["index", "Umgebungsindex", "Punkte"]];
 
@@ -9,6 +12,7 @@ class FritzboxWlanCard extends HTMLElement {
     this.attachShadow({ mode: "open" });
     this._scanFilters = new Map();
     this._scanOpen = new Set();
+    this._detailOpen = new Set();
     this._history = new Map();
     this.shadowRoot.addEventListener?.("click", event => {
       const {historyKey, historyHours} = event.target?.dataset || {};
@@ -75,7 +79,7 @@ class FritzboxWlanCard extends HTMLElement {
       if (["tx", "rx"].includes(a.measurement)) (band.historyIds ||= {})[a.measurement] = entityId;
       if (a.analysis_metric === "current_index") (band.historyIds ||= {}).index = entityId;
       if (Array.isArray(a.airtime_samples)) band.airtime = { entityId, state, attributes: a };
-      if (["recommended_channel", "current_index", "airtime_warning", "tx_average", "rx_average", "tx_peak", "rx_peak", "scan_count", "strongest_signal_dbm"].includes(a.analysis_metric)) {
+      if (["recommended_channel", "current_index", "airtime_warning", "tx_average", "rx_average", "tx_peak", "rx_peak", "scan_count", "strongest_signal_dbm", "diagnosis_status"].includes(a.analysis_metric)) {
         (band.analysis ||= {})[a.analysis_metric] = state;
       }
     }
@@ -450,8 +454,7 @@ class FritzboxWlanCard extends HTMLElement {
     const ids=this._historyIds(band);
     if (!Object.keys(ids).length) return "";
     const key=JSON.stringify([host,bandKey]), escapedKey=this._esc(key);
-    let entry=this._history.get(key);
-    if (entry?.signature!==JSON.stringify(ids) || entry?.source!==this._hass?.connection) entry=null;
+    const entry=this._historyEntry(band,host,bandKey);
     const controls=[24,168].map(hours=>`<button type="button" data-history-key="${escapedKey}" data-history-hours="${hours}" aria-pressed="${entry?.hours===hours}" ${entry?.loading&&entry.hours===hours?"disabled":""}>${hours===24?"24 Stunden":"7 Tage"}</button>`).join("");
     let body='<div class="scan-note">Zeitraum wählen, um den gespeicherten Verlauf abzurufen.</div>';
     if (entry?.loading) body='<div class="scan-note" role="status">Verlauf wird geladen …</div>';
@@ -468,12 +471,206 @@ class FritzboxWlanCard extends HTMLElement {
         <h4>Umgebungsindex · Stundenmittel (Punkte)</h4>
         ${this._historyChart([{kind:"index",label:"Netzdichte-Index",series:series.index}],start,end,"Punkte")}
         ${this._historySummary(entry)}
+        <div class="history-diagnosis"><b>Historischer Diagnosehinweis</b><div>${this._esc(this._channelHistoryDiagnosis(entry))}</div><div class="diagnosis-note">Prüfregel: mindestens 3 dokumentierte Kanalwechsel in einem rollierenden 24-Stunden-Fenster; keine Aussage über die Ursache.</div></div>
         <div class="scan-note">Zeitgewichtete Recorder-Zustände, keine lückenlose Funkmessung. Unbekannte Zustände und nicht belegte Zeiten bleiben Lücken; Stundenmittel ab 50 % gültiger Zustandsdauer. Nicht aufgezeichnete Ausfälle sind nicht erkennbar. Der Index bewertet nur gemeldete Netzdichte, nicht die WLAN-Qualität.</div>`;
         entry.renderedBody=body;
         entry.renderedZone=zone;
       }
     }
     return `<section class="history-panel"><h4>WLAN-Langzeitanalyse</h4><div class="history-buttons">${controls}</div>${body}</section>`;
+  }
+
+  _diagnosisNumber(value, max=Infinity) {
+    if (typeof value !== "number" && (typeof value !== "string" || !/^\d+(?:\.\d+)?$/.test(value.trim()))) return null;
+    const n=Number(value);
+    return Number.isFinite(n) && n>=0 && n<=max ? n : null;
+  }
+
+  _diagnosisInfo(band) {
+    const sensor=band?.analysis?.diagnosis_status;
+    if (!band) return null;
+    if (!this._usable(sensor) || !DIAGNOSIS_STATES.includes(sensor.state) || band.state?.attributes?.connection_ok===false) {
+      return {status:"Nicht bewertbar", findings:[], missing:["Diagnose-Sensor nicht verfügbar"], actions:["Verbindung und verfügbare Entitäten prüfen."], unsupported:false, available:false};
+    }
+    const a=sensor.attributes || {};
+    const number=(key,max)=>this._diagnosisNumber(a[key],max);
+    const count=number("diagnosis_network_count");
+    const weight=number("diagnosis_adjacent_weight");
+    const threshold=number("diagnosis_airtime_threshold",100);
+    const candidate=number("diagnosis_candidate",233);
+    const reasonMap={
+      blocked_channel:["Aktueller Kanal laut FRITZ!OS als blockiert gemeldet.","Kanalstatus in der FRITZ!Box prüfen; blockierte Kanäle nicht manuell erzwingen."],
+      interference_reported:["FRITZ!OS meldet eine Störung am aktuellen Kanal.","Kanal- und Störungsübersicht im Router prüfen; Ursache nicht allein aus dem Flag ableiten."],
+      airtime_high:[`AVM-Einzelwerte in Warnphase ab eingestellter Schwelle${threshold===null?"":` (${threshold} %)`} nach konfigurierter Abrufzahl.`,"Verlauf prüfen und eigene zeitgleiche Übertragungen untersuchen."],
+      airtime_observe:[`AVM-Einzelwert ab Warnschwelle${threshold===null?"":` (${threshold} %)`}; weitere Abrufe abwarten.`,"Verlauf beobachten; ein einzelner Abruf belegt keine dauerhafte Überlastung."],
+      airtime_window_high:[`Letzter Abruf unter der Schwelle, aber mindestens ein gleitender AVM-Mittelwert erreicht noch die Warnschwelle${threshold===null?"":` (${threshold} %)`}.`,"Den weiteren Verlauf abwarten; hohe ältere Werte liegen noch im Messfenster."],
+      dense_channel:[`Hohe gemeldete Netzdichte am aktuellen Kanal${count===null?"":` (${count} Netze)`}.`,"Kanalkandidaten und WLAN-Umgebung vergleichen; geeignete Geräte gegebenenfalls auf ein anderes Band testen."],
+      adjacent_reference:[`Mögliche 2,4-GHz-Nachbarkanalüberlappung im 20-MHz-Modell${weight===null?"":` (Faktor ${weight.toFixed(2)})`}.`,"Kanalbreiten und benachbarte Kanäle prüfen; das Modell misst keine reale Störung."]
+    };
+    const missingMap={
+      band:"Frequenzband nicht gemeldet",
+      channel:"Aktueller Kanal unbekannt",
+      network_count:"Netzanzahl am aktuellen Kanal fehlt",
+      blocked_flag:"Blockierungsstatus unbekannt",
+      interference_flag:"Störungsstatus unbekannt",
+      airtime:"AVM-Einzelwerte fehlen",
+      airtime_warmup:"Noch keine drei gültigen Airtime-Abrufe"
+    };
+    const rawReasons=Array.isArray(a.diagnosis_reasons)?a.diagnosis_reasons:[];
+    const rawMissing=Array.isArray(a.diagnosis_missing)?a.diagnosis_missing:[];
+    const reasons=Object.keys(reasonMap).filter(code=>rawReasons.includes(code));
+    const missing=Object.keys(missingMap).filter(code=>rawMissing.includes(code)).map(code=>missingMap[code]);
+    // Treat unknown evidence/schema as incomplete, never turn it into green.
+    const malformed=!Array.isArray(a.diagnosis_reasons)||!Array.isArray(a.diagnosis_missing)||rawReasons.some(code=>!Object.hasOwn(reasonMap,code))||rawMissing.some(code=>!Object.hasOwn(missingMap,code));
+    if (malformed) missing.push("Diagnosedaten unvollständig");
+    const actions=[...new Set(reasons.map(code=>reasonMap[code][1]))];
+    if (candidate!==null && Number.isInteger(candidate) && candidate>0) {
+      const flags=[a.diagnosis_candidate_dfs===true?"DFS gemeldet":a.diagnosis_candidate_dfs!==false?"DFS unbekannt":null,
+        a.diagnosis_candidate_interference!==false?"Störungsstatus nicht ausdrücklich frei":null].filter(Boolean);
+      actions.push(`Kanal ${candidate} als Alternative prüfen${flags.length?` (${flags.join(", ")})`:""}; kein Nachweis einer Verbesserung.`);
+    }
+    const unsupported=rawMissing.includes("band");
+    if (missing.length && !unsupported) actions.push("Fehlende Daten oder weitere Abrufe abwarten.");
+    const status=sensor.state==="Unauffällig"&&(missing.length||reasons.length)?"Nicht bewertbar":sensor.state;
+    return {status,findings:reasons.map(code=>reasonMap[code][0]),missing,actions,unsupported,available:true,
+      overlap:weight, count, candidate};
+  }
+
+  _diagnosisPill(info) {
+    if (!info) return "";
+    const status=info.unsupported?"Band nicht gemeldet":info.status;
+    const cls=info.status==="Auffällig"?"alert":info.status==="Beobachten"?"watch":info.status==="Unauffällig"?"clear":"unknown";
+    return `<span class="diagnosis-pill ${cls}">${this._esc(status)}</span>`;
+  }
+
+  _diagnosisBand(band, bandKey) {
+    const info=this._diagnosisInfo(band);
+    if (!info) return "";
+    const list=items=>items.length?`<ul class="diagnosis-list">${items.map(item=>`<li>${this._esc(item)}</li>`).join("")}</ul>`:"";
+    return `<section class="diagnosis-band">
+      <div class="diagnosis-head"><b>Aktuelle Diagnose</b>${this._diagnosisPill(info)}</div>
+      ${info.findings.length?list(info.findings):info.status==="Unauffällig"?"<div>Keine Auffälligkeit in den bewerteten Kernindikatoren.</div>":""}
+      ${info.missing.length?`<div class="diagnosis-note">Nicht bewertet: ${this._esc(info.missing.join(" · "))}</div>`:""}
+      ${bandKey==="24ghz"&&info.overlap===null&&!info.unsupported&&info.available?"<div class='diagnosis-note'>20-MHz-Überlappungsmodell nicht bewertbar.</div>":""}
+      ${info.actions.length?`<b>Was prüfen?</b>${list(info.actions)}`:""}
+      <div class="diagnosis-note">Indikatoren aus FRITZ!OS, keine gemessene Verbindungsqualität.</div>
+    </section>`;
+  }
+
+  _meshDiagnosis(routers, bandKey) {
+    // All comparisons refer to each router's current channel, not the same AP
+    // or necessarily synchronized observations. Don't compare unlike windows.
+    const metrics=[["current_index","Umgebungsindex","Punkte"],["tx_average","Senden Ø","Prozentpunkte"],["rx_average","Empfangen Ø","Prozentpunkte"]];
+    const findings=[];
+    let comparisons=0;
+    for (const [metric,label,unit] of metrics) {
+      const groups=new Map();
+      for (const router of routers) {
+        const band=router.bands[bandKey];
+        if (!this._usable(band?.state)) continue;
+        const state=band.analysis?.[metric];
+        if (!this._usable(state)) continue;
+        const value=this._diagnosisNumber(state.state,100);
+        if (value===null) continue;
+        const a=state.attributes || {};
+        let key="index";
+        if (metric!=="current_index") {
+          const interval=this._diagnosisNumber(a.scan_interval),window=this._diagnosisNumber(a.window_polls),n=this._diagnosisNumber(a.airtime_observations);
+          if (!Number.isInteger(interval)||interval<30||interval>600||!Number.isInteger(window)||window<3||window>30||!Number.isInteger(n)||n<3||n>window) continue;
+          key=JSON.stringify([interval,window,n]);
+        }
+        if (!groups.has(key)) groups.set(key,[]);
+        groups.get(key).push({host:router.host,value});
+      }
+      for (const rows of groups.values()) {
+        if (rows.length<2) continue;
+        comparisons++;
+        rows.sort((a,b)=>a.value-b.value || a.host.localeCompare(b.host));
+        const low=rows[0],high=rows[rows.length-1],difference=high.value-low.value;
+        if (difference>=MESH_DIFFERENCE) {
+          const scale=metric==="current_index"?"Punkte":"%";
+          findings.push(`${label}: ${low.host} ${low.value.toFixed(1)} ${scale} ↔ ${high.host} ${high.value.toFixed(1)} ${scale} · Differenz ${difference.toFixed(1)} ${unit}`);
+        }
+      }
+    }
+    return {findings,comparisons};
+  }
+
+  _meshDiagnosisHtml(routers, bandKey) {
+    if (routers.length<2) return "";
+    const {findings,comparisons}=this._meshDiagnosis(routers,bandKey);
+    return `<div class="mesh-diagnosis">${findings.length?`<b>Mesh-Unterschiede zur Prüfung (ab ${MESH_DIFFERENCE})</b>${findings.map(f=>`<div>${this._esc(f)}</div>`).join("")}`:comparisons?"Keine Differenz ab 30 Punkten/Prozentpunkten in vergleichbaren Werten.":"Zu wenige vergleichbare Werte für Mesh-Diagnose."}
+      <div class="diagnosis-note">Jeweils aktiver Kanal; TX/RX nur bei gleichen Abruffenstern und mindestens 3 Abrufen. Nicht synchronisierte Momentaufnahmen, keine Rangfolge der Mesh-Qualität.</div></div>`;
+  }
+
+  _historyEntry(band,host,bandKey) {
+    const entry=this._history.get(JSON.stringify([host,bandKey]));
+    if (!entry || entry.signature!==JSON.stringify(this._historyIds(band)) || entry.source!==this._hass?.connection) return null;
+    return entry;
+  }
+
+  _channelHistoryDiagnosis(entry) {
+    const channel=entry?.series?.channel;
+    if (!channel?.seconds || !Number.isFinite(entry.start) || !Number.isFinite(entry.end) || entry.end<=entry.start) return "Keine ausreichenden Kanal-Verlaufsdaten.";
+    // Largest number of documented changes in any rolling 24-hour window.
+    const changes=channel.changes;
+    let left=0, maximum=0;
+    for (let right=0;right<changes.length;right++) {
+      while (changes[right].time-changes[left].time>=24*HISTORY_HOUR) left++;
+      maximum=Math.max(maximum,right-left+1);
+    }
+    if (maximum>=CHANNEL_CHANGE_REVIEW) return `Kanalwechsel-Häufung: ${maximum} dokumentierte Wechsel innerhalb von 24 Stunden. Automatische Kanalwahl und DFS-Ereignisse prüfen; Ursache unbekannt.`;
+    if (channel.seconds/(entry.end-entry.start)<0.5) return "Zu wenig gültige Kanal-Zustandsdauer für die Häufungsbewertung.";
+    return `Keine Häufung ab ${CHANNEL_CHANGE_REVIEW} dokumentierten Wechseln pro 24 Stunden im geladenen Zeitraum.`;
+  }
+
+  _diagnosisReport(routers,labels) {
+    const lines=["FRITZ!Box WLAN-Diagnose", "Aktuelle FRITZ!OS-Indikatoren; keine gemessene WLAN-Qualität.", ""];
+    const counts=Object.fromEntries(DIAGNOSIS_STATES.map(s=>[s,0]));
+    let unsupported=0;
+    for (const router of routers) {
+      lines.push(router.host);
+      for (const [bandKey,label] of labels) {
+        const band=router.bands[bandKey],info=this._diagnosisInfo(band);
+        if (!info) { lines.push(`  ${label}: Keine Entitäten`); continue; }
+        if (info.unsupported) unsupported++;
+        else counts[info.status]++;
+        lines.push(`  ${label}: ${info.unsupported?"Band nicht gemeldet":info.status}`);
+        const current=this._usable(band.state)?this._diagnosisNumber(band.state.state,233):null;
+        const read=(key,max=100)=>this._usable(band.analysis?.[key])?this._diagnosisNumber(band.analysis[key].state,max):null;
+        const fmt=(n,unit)=>n===null?"–":`${n} ${unit}`;
+        lines.push(`    Kanal: ${current??"–"} · Netze am Kanal: ${info.count??"–"} · Index: ${fmt(read("current_index"),"Punkte")}`);
+        lines.push(`    TX Ø/Spitze: ${fmt(read("tx_average"),"%")} / ${fmt(read("tx_peak"),"%")} · RX Ø/Spitze: ${fmt(read("rx_average"),"%")} / ${fmt(read("rx_peak"),"%")}`);
+        const scan=this._scanSummary(band.analysis?.scan_count);
+        if (scan) lines.push(`    Umgebung: ${scan.count} Scan-Einträge${scan.complete?"":" (Teildaten)"}`);
+        lines.push(...info.findings.map(f=>`    - ${f}`),...info.missing.map(f=>`    Nicht bewertet: ${f}`),...info.actions.map(f=>`    Prüfen: ${f}`));
+        const entry=this._historyEntry(band,router.host,bandKey);
+        if (entry?.series) {
+          lines.push(`    Verlauf (${this._historyTime(entry.start,true,true)} – ${this._historyTime(entry.end,true,true)}): ${this._channelHistoryDiagnosis(entry)}`);
+          for (const [kind,metricLabel,unit] of HISTORY_METRICS) {
+            const series=entry.series[kind];
+            if (series?.seconds) lines.push(`      ${metricLabel}: Ø ${series.mean.toFixed(1)} ${unit}, Spitze ${series.peak.toFixed(1)} ${unit}, ${Math.round(series.seconds/(entry.end-entry.start)*100)} % gültige Zustandsdauer`);
+            else lines.push(`      ${metricLabel}: keine Verlaufsdaten`);
+          }
+          if (entry.series.channel?.seconds) lines.push(`      Dokumentierte Kanalwechsel: ${entry.series.channel.changes.length}`);
+        } else lines.push("    Verlauf nicht geladen oder nicht verfügbar.");
+      }
+      lines.push("");
+    }
+    if (routers.length>1) {
+      lines.push("Mesh-Vergleich (nicht synchronisierte Momentaufnahmen):");
+      for (const [key,label] of labels) {
+        const mesh=this._meshDiagnosis(routers,key);
+        lines.push(`  ${label}: ${mesh.findings.length?mesh.findings.join("; "):mesh.comparisons?"Keine Differenz ab 30":"Nicht genügend vergleichbare Werte"}`);
+      }
+    }
+    lines.push("", "Kanalwechsel-Häufung und Mesh-Differenzen sind Prüfhilfen. Keine automatischen Router-Änderungen. Nicht aufgezeichnete Ausfälle sind nicht erkennbar.");
+    const summary=DIAGNOSIS_STATES.map(status=>`<span class="diagnosis-count">${this._diagnosisPill({status})}<b>${counts[status]}</b></span>`).join("");
+    return `<section class="diagnosis-overview"><div class="comparison-title">WLAN-Diagnose</div><div class="diagnosis-counts">${summary}</div>
+      <div class="diagnosis-note">Frequenzbänder je Router · ${unsupported} nicht gemeldet · keine automatische Änderung von WLAN-Einstellungen.</div>
+      <details class="diagnosis-report" data-detail-key="report"${this._detailOpen.has("report")?" open":""}><summary>Diagnosebericht anzeigen</summary>
+      <div class="diagnosis-note">Bericht mit aktuellen Indikatoren und bereits geladenen Verläufen. Text markieren und kopieren; Routeradressen vor dem Teilen prüfen.</div>
+      <textarea data-diagnosis-report readonly aria-label="Kopierbarer WLAN-Diagnosebericht" rows="12">${this._esc(lines.join("\n"))}</textarea></details></section>`;
   }
 
   _render() {
@@ -483,7 +680,13 @@ class FritzboxWlanCard extends HTMLElement {
       if (details.open) this._scanOpen.add(details.dataset.scanKey);
       else this._scanOpen.delete(details.dataset.scanKey);
     }
-    const focus = this.shadowRoot.activeElement?.dataset;
+    for (const details of this.shadowRoot.querySelectorAll?.("details[data-detail-key]") || []) {
+      if (details.open) this._detailOpen.add(details.dataset.detailKey);
+      else this._detailOpen.delete(details.dataset.detailKey);
+    }
+    const active=this.shadowRoot.activeElement;
+    const focus = active?.dataset;
+    const reportSelection=focus && Object.hasOwn(focus,"diagnosisReport")?[active.selectionStart,active.selectionEnd,active.scrollTop]:null;
     const scroll = new Map(Array.from(this.shadowRoot.querySelectorAll?.("div.scan-table-wrap[data-scan-key]") || [])
       .map(wrap=>[wrap.dataset.scanKey,[wrap.scrollTop,wrap.scrollLeft]]));
     const routers = this._discoverRouters();
@@ -506,16 +709,17 @@ class FritzboxWlanCard extends HTMLElement {
             const signal = scan?.strongest == null ? "–" : `${scan.strongest} dBm`;
             return `<div class="compare-row"><span class="compare-router">${this._esc(router.host)}</span><span>Kanal <b>${this._esc(current)}</b></span><span><b>${this._esc(width)}</b></span><span>Funk <b>${this._esc(latest)}</b></span><span>Fremd <b>${this._esc(foreign)}${scan && !scan.complete ? " (Teil)" : ""}</b></span>${scanState ? `<span>Stärkstes Signal <b>${this._esc(signal)}</b></span>` : ""}</div>`;
           }).join("");
-          return `<article class="compare-band"><h3>${label}</h3>${rows}</article>`;
+          return `<article class="compare-band"><h3>${label}</h3>${rows}${this._meshDiagnosisHtml(routers,key)}</article>`;
         }).join("")}</div>
       </section>` : "";
 
-    const content = routers.length ? comparison + routers.map(router => `
+    const content = routers.length ? this._diagnosisReport(routers,labels) + comparison + routers.map(router => `
       <section class="router">
         <div class="router-head"><div><div class="router-title">${this._esc(router.host)}</div><div class="sub">FRITZ!Box / Mesh-Knoten · ${router.connectionError ? "Verbindung gestört" : Object.values(router.bands).some(band => this._usable(band.state)) ? "Letzter Abruf erfolgreich" : "Keine aktuellen Kanaldaten"}</div></div><span class="dot ${router.connectionError ? "error" : Object.values(router.bands).some(band => this._usable(band.state)) ? "" : "unknown"}"></span></div>
         <div class="bands">${labels.map(([key, label]) => {
           const band = router.bands[key];
-          return `<article class="band"><div class="band-head"><h3>${label}</h3>${this._usable(band?.state) ? `<span class="pill">${this._esc(band.attributes.channel_width_mhz ? `${band.attributes.channel_width_mhz} MHz` : "Band erkannt")}</span>` : `<span class="pill muted">Nicht verfügbar</span>`}</div>${this._analysis(band)}${this._chart(band, label)}${this._airtimeChart(band)}${this._environment(band, router.host, key)}${this._historyPanel(band, router.host, key)}</article>`;
+          const detailKey=JSON.stringify([router.host,key,"live"]);
+          return `<article class="band"><div class="band-head"><h3>${label}</h3>${this._usable(band?.state) ? `<span class="pill">${this._esc(band.attributes.channel_width_mhz ? `${band.attributes.channel_width_mhz} MHz` : "Band erkannt")}</span>` : `<span class="pill muted">Nicht verfügbar</span>`}</div>${this._diagnosisBand(band,key)}<details class="live-details" data-detail-key="${this._esc(detailKey)}"${this._detailOpen.has(detailKey)?" open":""}><summary>Live-Messwerte und WLAN-Umgebung</summary>${this._analysis(band)}${this._chart(band, label)}${this._airtimeChart(band)}${this._environment(band, router.host, key)}</details>${this._historyPanel(band, router.host, key)}</article>`;
         }).join("")}</div>
       </section>`).join("") : `<div class="empty global">Noch keine FRITZ!Box-Kanaldaten gefunden. Prüfe, ob die Integration geladen ist und die Kanal-Sensoren Attribute wie <code>router_host</code> und <code>channels</code> besitzen.</div>`;
 
@@ -560,12 +764,30 @@ class FritzboxWlanCard extends HTMLElement {
         .history-summary,.history-changes{display:grid;gap:5px;margin-top:10px;padding:8px;border-radius:6px;background:var(--secondary-background-color);font-size:.73rem;line-height:1.45;overflow-wrap:anywhere}
         .history-chart{overflow-x:auto}.history-chart svg{min-width:340px}
         .history-line{stroke-width:3;stroke-linecap:butt}.history-line.tx{stroke:var(--success-color,#43a047)}.history-line.rx{stroke:var(--info-color,#42a5f5)}.history-line.index{stroke:var(--primary-color,#9c6ade)}.indexkey{background:var(--primary-color,#9c6ade)}
+        .diagnosis-overview{border:1px solid var(--divider-color);border-radius:12px;padding:14px;margin:0 0 16px}
+        .diagnosis-counts{display:flex;flex-wrap:wrap;gap:8px 12px}.diagnosis-count{display:flex;align-items:center;gap:6px;font-size:.86rem;font-variant-numeric:tabular-nums}
+        .diagnosis-pill{display:inline-block;font-size:.7rem;font-weight:650;padding:4px 8px;border:1px solid currentColor;border-radius:20px;line-height:1.35;overflow-wrap:anywhere}
+        .diagnosis-pill.alert{color:var(--error-color,#b3261e)}.diagnosis-pill.watch{color:var(--warning-color,#986600)}.diagnosis-pill.clear{color:var(--success-color,#267642)}.diagnosis-pill.unknown{color:var(--secondary-text-color)}
+        .diagnosis-band{display:grid;gap:6px;padding:10px;border:1px solid var(--divider-color);border-radius:8px;margin:8px 0;font-size:.78rem;line-height:1.45;overflow-wrap:anywhere}
+        .diagnosis-head{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}.diagnosis-list{padding-left:17px;margin:0}.diagnosis-list li+li{margin-top:4px}.diagnosis-note{font-size:.72rem;color:var(--secondary-text-color);line-height:1.4;overflow-wrap:anywhere}
+        .mesh-diagnosis,.history-diagnosis{display:grid;gap:5px;border-top:1px solid var(--divider-color);padding:8px 0 0;margin-top:8px;font-size:.74rem;line-height:1.45;overflow-wrap:anywhere}
+        .live-details,.diagnosis-report{border:1px solid var(--divider-color);border-radius:8px;padding:8px;margin-top:10px;font-size:.78rem}
+        .live-details>summary,.diagnosis-report>summary{cursor:pointer;font-weight:600;line-height:1.6}
+        .diagnosis-report textarea{display:block;width:100%;box-sizing:border-box;resize:vertical;min-height:110px;margin-top:8px;border:1px solid var(--divider-color);border-radius:6px;background:var(--card-background-color);color:var(--primary-text-color);padding:8px;font:inherit;line-height:1.45}
         @media(max-width:600px){ha-card{padding:12px}.bands,.comparison-bands{grid-template-columns:1fr}.bands{padding:8px}.stats{gap:6px 12px}}
       </style>
       <ha-card><div class="main-title">${this._esc(this._config.title)}</div>${content}</ha-card>`;
     for (const wrap of this.shadowRoot.querySelectorAll?.("div.scan-table-wrap[data-scan-key]") || []) {
       const position = scroll.get(wrap.dataset.scanKey);
       if (position) [wrap.scrollTop, wrap.scrollLeft] = position;
+    }
+    if (reportSelection) {
+      const report=this.shadowRoot.querySelector?.("textarea[data-diagnosis-report]");
+      if (report) {
+        report.focus({preventScroll:true});
+        report.setSelectionRange(Math.min(reportSelection[0],report.value.length),Math.min(reportSelection[1],report.value.length));
+        report.scrollTop=reportSelection[2];
+      }
     }
     if (focus?.historyKey && focus?.historyHours) {
       for (const button of this.shadowRoot.querySelectorAll?.("button[data-history-key]") || []) {

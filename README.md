@@ -14,6 +14,7 @@ Home-Assistant-Integration zur Anzeige der WLAN-Kanalbelegung und Funkumgebung e
 - Kanalempfehlung je Frequenzband auf Basis mehrerer Abrufe, Umgebungsindex (0–100 Punkte) und Hinweis auf anhaltend hohe AVM-Einzelwerte.
 - Filterbare WLAN-Umgebungsliste pro Router und Frequenzband, getrennte Signalwertskalen, 2,4-GHz-Referenzmodell für mögliche Kanalüberlappungen und erweiterter Mesh-Vergleich.
 - Einstellbare WLAN-Überwachung pro Router einschließlich Abfrageintervall, Warnschwelle, Messfenster, getrennten TX-/RX-Durchschnitts- und Spitzenwerten sowie optionalen Home-Assistant-Benachrichtigungen.
+- Intelligente WLAN-Diagnose mit eigenem Diagnose-Sensor pro Frequenzband, Hinweisen zu Netzdichte, AVM-Einzelwerten, Kanalflags, 2,4-GHz-Referenzmodell, Mesh-Unterschieden und dokumentierten Kanalwechsel-Häufungen.
 - WLAN-Langzeitanalyse je Router und Frequenzband über 24 Stunden oder sieben Tage: historische TX-/RX- und Umgebungsindex-Stundenmittel, Spitzenwerte, dokumentierte Kanalwechsel und automatische Zusammenfassung auf Grundlage der vorhandenen Recorder-Historie.
 - Eigene Lovelace-Karte mit Kanaldiagrammen, Messkurven und Vergleich der eingerichteten FRITZ!Box-/Mesh-Knoten; die Spalten passen sich der verfügbaren Kartenbreite an.
 - Lokale Abfrage im Heimnetz; keine externe Cloud-Verbindung ist für den Datenabruf vorgesehen.
@@ -72,6 +73,7 @@ Für jedes vom Router unterstützte Frequenzband werden folgende Sensorarten ang
 | WLAN Senden / Empfangen Spitzenwert | Separate TX-/RX-Maximalwerte im gleitenden Abruffenster in Prozent |
 | WLAN Umgebung | Anzahl der als fremd erkannten Scan-Einträge; normalisierte Liste als Attribut |
 | WLAN Stärkstes Fremdsignal | Größter interpretierbarer negativer Signalwert (dBm), sofern verfügbar |
+| WLAN Diagnose | Nachvollziehbarer Status pro Frequenzband mit maschinenlesbaren Gründen und fehlenden Prüfdaten |
 
 Zusätzliche Attribute enthalten – sofern von FRITZ!OS geliefert – unter anderem Kanalinformationen, erkannte Netzwerke, DFS-/Blockierungsinformationen, Messzeitpunkte sowie getrennte Sende- und Empfangswerte.
 
@@ -214,6 +216,32 @@ Voraussetzung ist die aktivierte Home-Assistant-Integration **History** samt **R
 
 Die Auswertung betrachtet den jeweils gespeicherten Zustandswert bis zur nächsten Zustandsänderung. Unbekannte bzw. nicht verfügbare Zustände und Zeit vor dem ersten verfügbaren Zustand werden nicht als null gewertet; Diagrammabschnitte benötigen mindestens 50 % gültige Zustandsdauer. Fehlende Aufzeichnungen ohne entsprechenden Zustandswechsel (etwa bei einem Recorder-Ausfall) können nicht zuverlässig erkannt werden. Die Zustandsdauer bedeutet daher **keine lückenlose Messabdeckung**. Die Analyse nutzt die gespeicherte Rohhistorie für maximal sieben Tage, nicht die unbegrenzt aufbewahrten Home-Assistant-Langzeitstatistiken. Das bisherige Sensorverhalten und die Routereinstellungen bleiben unverändert.
 
+## Intelligente WLAN-Diagnose (ab v0.13.0)
+
+Die Karte zeigt oben eine Zusammenfassung der Diagnosezustände aller erkannten Router und Frequenzbänder. Jeder Router erhält pro Frequenzband einen zusätzlichen Diagnose-Sensor mit den Zuständen:
+
+| Zustand | Bedeutung |
+|---|---|
+| Auffällig | FRITZ!OS meldet den aktuell verwendeten Kanal ausdrücklich als blockiert bzw. gestört oder der konfigurierbare Auslastungshinweis steht auf „Erhöht“. |
+| Beobachten | Mindestens ein Prüfhinweis: aktuelle erhöhte AVM-Einzelwerte vor Erreichen der Warnphase, gleitender TX-/RX-Mittelwert mindestens auf der Warnschwelle trotz niedrigeren letzten Abrufs, hohe gemeldete Netzdichte oder möglicher Nachbarkanaleffekt im Referenzmodell. |
+| Unauffällig | Keine Auffälligkeit in den bewerteten **Kernindikatoren** und alle Kernprüfungen möglich: aktueller Kanal, Netzanzahl, ausdrückliche Blockierungs- und Störungsflags sowie mindestens drei gültige Airtime-Abrufe. Das ist kein Nachweis einer störungsfreien WLAN-Verbindung. |
+| Nicht bewertbar | Keine positive Auffälligkeit auswertbar, aber mindestens eine Kernprüfung fehlt oder das Band wird nicht gemeldet. Bei fehlgeschlagenem Routerabruf kann der Sensor nicht verfügbar sein. |
+
+Auffälligkeiten haben Vorrang vor fehlenden Angaben; diese werden dennoch getrennt aufgeführt. Die sensorischen Gründe (`diagnosis_reasons`) und fehlenden Prüfungen (`diagnosis_missing`) sind als stabile Codes in den Entitätsattributen enthalten. Die Diagnose wird bei vorhandenem Routerabruf exakt einmal je Band gebildet und enthält keine SSIDs oder MAC-Adressen. Vorhandene Sensor-IDs und Warnoptionen bleiben erhalten.
+
+Die Prüfregeln sind bewusst nachvollziehbar und konservativ:
+
+- **Netzdichte:** ab 10 gemeldeten Netzen auf dem aktuell verwendeten Kanal. Dies ist eine feste Heuristik, keine physikalische Überlastungsgrenze.
+- **Nachbarkanäle:** nur bei einem vollständigen, anwendbaren 2,4-GHz-20-MHz-Referenzmodell (Kanäle 1–13); Hinweis ab einem gewichteten Nachbarkanalfaktor von 3. Fehlende Angaben oder andere Kanalbreiten werden nicht als null Überlappung interpretiert. Das Modell bleibt optional für die Kernbewertung.
+- **AVM-Einzelwerte:** aktuelle Warnphase nach den individuellen Einstellungen; zusätzlich wird bei mindestens drei gültigen Abrufen ein noch erhöhter gleitender Mittelwert nach Unterschreiten der Schwelle beobachtet. Der Warnhinweis und die vorhandenen Benachrichtigungsregeln bleiben unverändert.
+- **Kanalempfehlung:** eine andere bereits ermittelte Empfehlung wird als Prüfoption gezeigt, inklusive unbekannter DFS-/Störungsflags. Kein automatischer Wechsel und kein Nachweis einer besseren Verbindung.
+- **Mesh:** je Frequenzband werden Unterschiede ab 30 Indexpunkten bzw. 30 Prozentpunkten zwischen mindestens zwei vergleichbaren Routern ausgewiesen. TX/RX-Mittelwerte werden nur bei identischem Abrufintervall, Fenster und Zahl gültiger Abrufe (mindestens drei) verglichen. Jeder Wert beschreibt den eigenen aktiven Kanal; die Abrufe sind nicht garantiert synchron. Keine Rangfolge der Mesh- oder Verbindungsqualität.
+- **Historische Häufung:** nach manuellem Laden von 24 Stunden oder sieben Tagen wird ein Hinweis ab drei dokumentierten Kanalwechseln in einem rollierenden 24-Stunden-Fenster angezeigt. Bei unzureichender gültiger Zustandsdauer (<50 %) und ohne Häufung bleibt der Verlauf nicht bewertbar. Unbekannte Zustände werden nicht überbrückt. Ein Wechsel kann eine normale automatische oder DFS-bedingte Anpassung sein. Die historische Auswertung verändert den aktuellen Diagnose-Sensor nicht.
+
+Die Karte zeigt verständliche Prüfhinweise und behält alle bisherigen Live-Diagramme, WLAN-Umgebungslisten und Langzeitprotokolle bei. Der Abschnitt **Live-Messwerte und WLAN-Umgebung** ist standardmäßig eingeklappt. Über **Diagnosebericht anzeigen** lässt sich ein Textbericht mit verfügbaren aktuellen Indikatoren, Mesh-Vergleichen und bereits geladenen Verläufen kopieren. Der Bericht enthält Routeradressen, aber keine SSID-Liste; Routeradressen vor öffentlichem Teilen prüfen. Es erfolgen keine zusätzlichen Routerabfragen und keine automatischen Änderungen an der FRITZ!Box.
+
+**Grenzen:** FRITZ!OS-Felder und AVM-Einzelwerte sind weiterhin nur vorläufig interpretiert. Die Diagnose beurteilt dokumentierte Indikatoren, nicht Durchsatz, Latenz, Paketverlust, Funkabdeckung, Mesh-Backhaul oder reale Verbindungsqualität. Die genannten Schwellen für Netzanzahl, Überlappung, Mesh-Differenz und historische Wechsel sind feste Prüfhilfen, keine normierten Grenzwerte.
+
 ## Fehlerbehebung
 
 ### Anmeldung schlägt fehl
@@ -246,7 +274,7 @@ Die Zugangsdaten werden als Daten des Home-Assistant-Konfigurationseintrags gesp
 
 ## Entwicklung und Tests
 
-Die Python-Regressionstests für die Bewertungslogik und Scan-Normalisierung laufen mit synthetischen Testdaten ohne Home-Assistant-Installation:
+Die Python-Regressionstests für die Bewertungslogik, Diagnose und Scan-Normalisierung laufen mit synthetischen Testdaten ohne Home-Assistant-Installation:
 
 ```sh
 python -m unittest discover -s tests -v

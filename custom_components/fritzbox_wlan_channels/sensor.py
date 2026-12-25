@@ -42,6 +42,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_e
             ("rx_peak", "Empfangen Spitzenwert"),
             ("scan_count", "Umgebung"),
             ("strongest_signal_dbm", "Stärkstes Fremdsignal"),
+            ("diagnosis_status", "Diagnose"),
         ):
             entities.append(FritzBoxAnalysisSensor(
                 coordinator, entry, band_key, label, metric, suffix
@@ -169,6 +170,7 @@ class FritzBoxAnalysisSensor(_FritzBoxEntity):
             "airtime_warning": "mdi:alert-circle-outline",
             "scan_count": "mdi:wifi-marker",
             "strongest_signal_dbm": "mdi:wifi-strength-3",
+            "diagnosis_status": "mdi:wifi-alert",
         }.get(metric, "mdi:chart-areaspline")
         if metric == "current_index" or metric in ("tx_average", "rx_average", "tx_peak", "rx_peak"):
             self._attr_native_unit_of_measurement = "Punkte" if metric == "current_index" else "%"
@@ -203,7 +205,10 @@ class FritzBoxAnalysisSensor(_FritzBoxEntity):
         snapshot = self.snapshot
         if not snapshot:
             return attrs
-        if self.metric == "airtime_warning":
+        if self.metric == "diagnosis_status":
+            attrs.update({key: value for key, value in snapshot.items()
+                          if key.startswith("diagnosis_") and key != "diagnosis_status"})
+        elif self.metric == "airtime_warning":
             attrs.update({key: snapshot.get(key) for key in (
                 "threshold_percent", "warning_polls", "consecutive_high_polls", "scan_interval"
             )})

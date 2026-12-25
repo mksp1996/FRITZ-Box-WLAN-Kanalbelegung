@@ -5,6 +5,7 @@ from statistics import mean
 from .analysis import analyze_channels, airtime_warning, eligible_channels
 from .data import BANDS, _airtime_samples, _band_data, _used_channel
 from .environment import scan_band
+from .diagnosis import diagnose_band
 
 
 class BandMonitor:
@@ -109,7 +110,10 @@ class RouterMonitor:
             monitor.reset()
 
     def update(self, data):
-        return {
-            key: monitor.update(_band_data(data, key), scan_band(data, key))
-            for key, monitor in self.bands.items()
-        }
+        result = {}
+        for key, monitor in self.bands.items():
+            band = _band_data(data, key)
+            snapshot = monitor.update(band, scan_band(data, key))
+            snapshot.update(diagnose_band(band, snapshot, key))
+            result[key] = snapshot
+        return result

@@ -306,3 +306,137 @@ test("period range uses real elapsed hours across DST and time labels distinguis
   const result=card._historySeries([row(first,10),row(second,90)],"tx",first,second+hour);
   assert.deepEqual(result.buckets.map(b=>b.mean),[10,90]);
 });
+
+const diagnosis = (state, changes={}) => entity(state,{
+  analysis_metric:"diagnosis_status",diagnosis_reasons:[],diagnosis_missing:[],
+  diagnosis_network_count:2,diagnosis_adjacent_weight:null,diagnosis_airtime_threshold:80,
+  diagnosis_candidate:null,...changes
+});
+
+test("diagnosis presents explainable warning, missing data and candidate cautions", () => {
+  const card=new Card();
+  card.hass={states:{channel,diagnosis:diagnosis("Auffällig",{
+    diagnosis_reasons:["dense_channel","airtime_high","interference_reported"],
+    diagnosis_missing:["blocked_flag"],diagnosis_network_count:12,
+    diagnosis_airtime_threshold:65,diagnosis_candidate:11,diagnosis_candidate_dfs:null,diagnosis_candidate_interference:null
+  })}};
+  const html=card.shadowRoot.innerHTML;
+  assert.match(html,/diagnosis-pill alert">Auffällig/);
+  assert.match(html,/Hohe gemeldete Netzdichte am aktuellen Kanal \(12 Netze\)/);
+  assert.match(html,/eingestellter Schwelle \(65 %\)/);
+  assert.match(html,/Blockierungsstatus unbekannt/);
+  assert.match(html,/Kanal 11 als Alternative prüfen \(DFS unbekannt, Störungsstatus nicht ausdrücklich frei\)/);
+  assert.match(html,/Diagnosebericht anzeigen/);
+  assert.match(html,/Live-Messwerte und WLAN-Umgebung/);
+});
+
+test("diagnosis never renders green for unavailable, incomplete or unknown-schema status", () => {
+  const card=new Card();
+  for (const bad of [
+    {...diagnosis("Unauffällig"),state:"unavailable"},
+    diagnosis("Unauffällig",{connection_ok:false}),
+    diagnosis("Unauffällig",{diagnosis_missing:["airtime"]}),
+    diagnosis("Unauffällig",{diagnosis_reasons:["unknown_future_reason"]}),
+    diagnosis("Unauffällig",{diagnosis_missing:null})
+  ]) {
+    card.hass={states:{channel,diagnosis:bad}};
+    const info=card._diagnosisInfo(card._discoverRouters()[0].bands["24ghz"]);
+    assert.equal(info.status,"Nicht bewertbar");
+    assert.doesNotMatch(card.shadowRoot.innerHTML,/Keine Auffälligkeit in den bewerteten Kernindikatoren/);
+  }
+  card.hass={states:{channel,diagnosis:diagnosis("Unauffällig")}};
+  assert.match(card.shadowRoot.innerHTML,/Keine Auffälligkeit in den bewerteten Kernindikatoren/);
+});
+
+test("unsupported bands are separately counted instead of being called healthy", () => {
+  const card=new Card();
+  card.hass={states:{channel,diagnosis:diagnosis("Unauffällig"),no6:diagnosis("Nicht bewertbar",{frequency_band:"6 GHz",diagnosis_missing:["band"]})}};
+  assert.match(card.shadowRoot.innerHTML,/1 nicht gemeldet/);
+  assert.match(card.shadowRoot.innerHTML,/6 GHz: Band nicht gemeldet/);
+});
+
+test("mesh differences require valid current same-band values and like airtime windows", () => {
+  const card=new Card();
+  const forHost=(e,host)=>({...e,attributes:{...e.attributes,router_host:host}});
+  const avg=(value,interval=60,n=3,window=10)=>entity(String(value),{analysis_metric:"tx_average",scan_interval:interval,airtime_observations:n,window_polls:window});
+  card.hass={states:{
+    channel,index,avg:avg(10),
+    c2:forHost(channel,"other.box"),i2:forHost(entity("20",{analysis_metric:"current_index"}),"other.box"),avg2:forHost(avg(70),"other.box"),
+    c3:forHost(channel,"third.box"),avg3:forHost(avg(99,120),"third.box"),
+    c4:forHost(channel,"fourth.box"),avg4:forHost(avg(100,60,2),"fourth.box"),
+    c5:forHost(channel,"fifth.box"),avg5:forHost({...avg(100),state:"unavailable"},"fifth.box")
+  }};
+  const mesh=card._meshDiagnosis(card._discoverRouters(),"24ghz");
+  assert.equal(mesh.findings.length,2);
+  assert.ok(mesh.findings.some(f=>f.includes("Differenz 51.4 Punkte")));
+  assert.ok(mesh.findings.some(f=>f.includes("Differenz 60.0 Prozentpunkte")));
+  assert.ok(mesh.findings.every(f=>!f.includes("third.box")&&!f.includes("fourth.box")&&!f.includes("fifth.box")));
+  assert.match(card.shadowRoot.innerHTML,/Mesh-Unterschiede zur Prüfung/);
+  assert.deepEqual(card._meshDiagnosis(card._discoverRouters(),"5ghz").findings,[]);
+});
+
+test("mesh does not compare unlike windows or invent zero from missing states", () => {
+  const card=new Card();
+  const avg=(value,n,host)=>({state:value,attributes:{...attrs,router_host:host,analysis_metric:"tx_average",scan_interval:60,window_polls:10,airtime_observations:n}});
+  card.hass={states:{
+    channel,a:avg("0",3,"fritz.box"),
+    channel2:{...channel,attributes:{...channel.attributes,router_host:"other.box"}},b:avg("99",4,"other.box"),
+    channel3:{...channel,attributes:{...channel.attributes,router_host:"third.box"}},c:avg("unknown",3,"third.box")
+  }};
+  assert.deepEqual(card._meshDiagnosis(card._discoverRouters(),"24ghz"),{findings:[],comparisons:0});
+  assert.match(card.shadowRoot.innerHTML,/Zu wenige vergleichbare Werte/);
+});
+
+test("historical channel diagnosis detects only documented rolling 24-hour clusters", () => {
+  const card=new Card();
+  const start=0,end=7*24*hour;
+  const dense=card._historySeries([row(0,1),row(10,6),row(20,11),row(30,1),row(40,"unknown"),row(50,6)],"channel",start,end);
+  assert.equal(dense.changes.length,3);
+  assert.match(card._channelHistoryDiagnosis({series:{channel:dense},start,end}),/3 dokumentierte Wechsel innerhalb von 24 Stunden/);
+  const sparse=card._historySeries([row(0,1),row(hour,6),row(25*hour,11),row(49*hour,1)],"channel",start,end);
+  assert.match(card._channelHistoryDiagnosis({series:{channel:sparse},start,end}),/Keine Häufung/);
+  const partial=card._historySeries([row(end-10,1)],"channel",start,end);
+  assert.match(card._channelHistoryDiagnosis({series:{channel:partial},start,end}),/Zu wenig gültige/);
+  assert.match(card._channelHistoryDiagnosis({series:{},start,end}),/Keine ausreichenden/);
+});
+
+test("diagnosis report includes loaded history, not stale history or raw network names", async () => {
+  const card=new Card();
+  card.hass={states:{"sensor.channel":channel,diagnosis:diagnosis("Beobachten",{diagnosis_reasons:["adjacent_reference"],diagnosis_adjacent_weight:3}),scan},callWS:async msg=>{
+    const start=Date.parse(msg.start_time)/1000;
+    return {"sensor.channel":[row(start,1),row(start+hour,6),row(start+2*hour,11),row(start+3*hour,1)]};
+  }};
+  await card._loadHistory(historyKey,24);
+  const html=card.shadowRoot.innerHTML;
+  assert.match(html,/Historischer Diagnosehinweis/);
+  assert.match(html,/Kanalwechsel-Häufung: 3 dokumentierte Wechsel/);
+  assert.match(html,/Dokumentierte Kanalwechsel: 3/);
+  const textarea=html.match(/<textarea[^>]*>([\s\S]*?)<\/textarea>/)[1];
+  assert.match(textarea,/Kanalwechsel-Häufung/);
+  assert.match(textarea,/2,4 GHz: Beobachten/);
+  assert.doesNotMatch(textarea,/alert\(1\)|Weak/);
+  card.hass={states:{"sensor.renamed":channel,diagnosis:diagnosis("Beobachten")}};
+  assert.doesNotMatch(card.shadowRoot.innerHTML,/Kanalwechsel-Häufung: 3/);
+});
+
+test("diagnosis report and live details retain their open state on redraw", () => {
+  const card=new Card();
+  const detailKey=JSON.stringify(["fritz.box","24ghz","live"]);
+  card.hass={states:{channel,diagnosis:diagnosis("Unauffällig")}};
+  assert.doesNotMatch(card.shadowRoot.innerHTML,/class="live-details"[^>]* open/);
+  card.shadowRoot.querySelectorAll=selector=>selector==="details[data-detail-key]"?[
+    {open:true,dataset:{detailKey:"report"}},
+    {open:true,dataset:{detailKey}}
+  ]:[];
+  card.hass={states:{channel,diagnosis:diagnosis("Beobachten",{diagnosis_reasons:["airtime_observe"]})}};
+  assert.match(card.shadowRoot.innerHTML,/data-detail-key="report" open/);
+  assert.match(card.shadowRoot.innerHTML,/class="live-details"[^>]* open/);
+});
+
+test("unknown reason text and router names cannot inject HTML into diagnostic report", () => {
+  const card=new Card();
+  card.hass={states:{channel:{...channel,attributes:{...channel.attributes,router_host:"<script>host</script>"}},
+    diagnosis:diagnosis("Beobachten",{router_host:"<script>host</script>",diagnosis_reasons:["<script>bad</script>"]})}};
+  assert.doesNotMatch(card.shadowRoot.innerHTML,/<script>/);
+  assert.match(card.shadowRoot.innerHTML,/&lt;script&gt;host&lt;\/script&gt;/);
+});
