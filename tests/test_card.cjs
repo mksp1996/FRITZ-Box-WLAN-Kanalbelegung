@@ -1,7 +1,7 @@
 /* Lightweight Lovelace card regression tests using the real card class. */
 const assert = require("node:assert/strict");
 const test = require("node:test");
-let Card;
+let Card, Editor;
 global.HTMLElement = class {
   attachShadow() {
     this.shadowRoot = {
@@ -11,7 +11,7 @@ global.HTMLElement = class {
     };
   }
 };
-global.customElements = { get: () => undefined, define: (_, value) => { Card = value; } };
+global.customElements = { get: () => undefined, define: (name, value) => { if(name==="fritzbox-wlan-card") Card=value; else if(name==="fritzbox-wlan-card-editor") Editor=value; } };
 global.window = {};
 require("../custom_components/fritzbox_wlan_channels/www/fritzbox-wlan-card.js");
 
@@ -439,4 +439,220 @@ test("unknown reason text and router names cannot inject HTML into diagnostic re
     diagnosis:diagnosis("Beobachten",{router_host:"<script>host</script>",diagnosis_reasons:["<script>bad</script>"]})}};
   assert.doesNotMatch(card.shadowRoot.innerHTML,/<script>/);
   assert.match(card.shadowRoot.innerHTML,/&lt;script&gt;host&lt;\/script&gt;/);
+});
+
+test("v0.13 minimal configuration keeps every section, all routers and compact default", () => {
+  const card=new Card();
+  card.setConfig({type:"custom:fritzbox-wlan-card",title:"Meine FRITZ!Box"});
+  card.hass={states:{channel,airtime,index,scan,diagnosis:diagnosis("Unauffällig")}};
+  const html=card.shadowRoot.innerHTML;
+  assert.match(html,/<ha-card class="compact">/);
+  assert.match(html,/Meine FRITZ!Box/);
+  assert.match(html,/class="diagnosis-band"/);
+  assert.match(html,/<textarea data-diagnosis-report/);
+  assert.match(html,/class="comparison"/);
+  assert.match(html,/class="history-panel"/);
+  assert.match(html,/Verlauf laden · 24 Stunden/);
+  assert.doesNotMatch(html,/class="live-details"[^>]* open/);
+});
+
+test("selected router and band scope applies to report, comparison and history queries", async () => {
+  const card=new Card(), calls=[];
+  const on=(e,host,band)=>({...e,attributes:{...e.attributes,router_host:host,frequency_band:band}});
+  card.setConfig({routers:["http://fritz.box/"],bands:["24ghz"]});
+  card.hass={states:{
+    "sensor.selected":channel,"sensor.selected_tx":tx,diagnosis:diagnosis("Unauffällig"),
+    "sensor.other_router":on(channel,"repeater.box","2,4 GHz"),
+    "sensor.other_band":on(channel,"fritz.box","5 GHz")
+  },callWS:async msg=>{calls.push(msg);return {};}};
+  let html=card.shadowRoot.innerHTML;
+  assert.deepEqual(card._discoverRouters().map(r=>[r.host,Object.keys(r.bands)]),[["fritz.box",["24ghz"]]]);
+  assert.doesNotMatch(html,/repeater\.box|<h3>5 GHz<\/h3>|5 GHz: /);
+  await card._loadHistory(JSON.stringify(["repeater.box","24ghz"]),24);
+  await card._loadHistory(JSON.stringify(["fritz.box","5ghz"]),24);
+  assert.equal(calls.length,0);
+  await card._loadHistory(historyKey,24);
+  assert.equal(calls.length,1);
+  assert.deepEqual(calls[0].entity_ids,["sensor.selected_tx","sensor.selected"]);
+});
+
+test("empty, missing and invalid selections never accidentally expand scope", () => {
+  const card=new Card();
+  card.hass={states:{channel}};
+  card.setConfig({routers:[]});
+  assert.match(card.shadowRoot.innerHTML,/Keine ausgewählten Router gefunden/);
+  assert.doesNotMatch(card.shadowRoot.innerHTML,/class="router-title"/);
+  card.setConfig({routers:["offline.box"]});
+  assert.match(card.shadowRoot.innerHTML,/Keine ausgewählten Router gefunden/);
+  card.setConfig({bands:[]});
+  assert.match(card.shadowRoot.innerHTML,/Keine Frequenzbänder ausgewählt/);
+  for(const config of [{routers:"fritz.box"},{routers:[null]},{bands:["7ghz"]},{bands:null},{layout:"unknown"},{show_history:"false"},{history_hours:48},{title:1},null]) {
+    assert.throws(()=>card.setConfig(config));
+  }
+});
+
+test("all section controls independently omit markup; recommendation candidate also hidden in report", () => {
+  const card=new Card();
+  const states={channel,airtime,recommendation,index,scan,diagnosis:diagnosis("Beobachten",{diagnosis_candidate:11,diagnosis_reasons:["dense_channel"],diagnosis_network_count:12})};
+  card.hass={states};
+  card.setConfig({bands:["24ghz"],show_recommendations:false,show_mesh:false,show_environment:false,show_channel_chart:false,show_airtime_chart:false,show_history:false});
+  let html=card.shadowRoot.innerHTML;
+  assert.doesNotMatch(html,/class="comparison"|class="scan-details"|data-chart-kind="channel"|data-chart-kind="airtime"|class="history-panel"|Kanal 11 als Alternative prüfen|analysis-label">Kanalempfehlung/);
+  assert.match(html,/class="diagnosis-band"/);
+  assert.match(html,/<textarea data-diagnosis-report/);
+  assert.match(html,/analysis-label">Umgebungsindex/);
+  card.setConfig({bands:["24ghz"],show_diagnosis:false,show_report:true,show_analysis:false,show_recommendations:true});
+  html=card.shadowRoot.innerHTML;
+  assert.doesNotMatch(html,/class="diagnosis-band"|class="diagnosis-counts"|analysis-label">Umgebungsindex/);
+  assert.match(html,/analysis-label">Kanalempfehlung/);
+  assert.match(html,/<textarea data-diagnosis-report/);
+  card.setConfig({show_diagnosis:false,show_report:false,show_mesh:false,show_analysis:false,show_recommendations:false,show_channel_chart:false,show_airtime_chart:false,show_environment:false,show_history:false});
+  html=card.shadowRoot.innerHTML;
+  assert.doesNotMatch(html,/class="diagnosis-overview"|<textarea data-diagnosis-report|class="live-details"|class="history-panel"/);
+});
+
+test("detailed mode opens live details by default, preserves manual closure and resets on mode change", () => {
+  const card=new Card(),key=JSON.stringify(["fritz.box","24ghz","live"]);
+  card.setConfig({layout:"detailed",bands:["24ghz"]});
+  card.hass={states:{channel}};
+  assert.match(card.shadowRoot.innerHTML,/<ha-card class="detailed">/);
+  assert.match(card.shadowRoot.innerHTML,/class="live-details"[^>]* open/);
+  card.shadowRoot.querySelectorAll=selector=>selector==="details[data-detail-key]"?[{open:false,dataset:{detailKey:key}}]:[];
+  card.hass={states:{channel:{...channel}}};
+  assert.doesNotMatch(card.shadowRoot.innerHTML,/class="live-details"[^>]* open/);
+  card.setConfig({layout:"compact",bands:["24ghz"]});
+  assert.doesNotMatch(card.shadowRoot.innerHTML,/class="live-details"[^>]* open/);
+  card.setConfig({layout:"detailed",bands:["24ghz"]});
+  assert.match(card.shadowRoot.innerHTML,/class="live-details"[^>]* open/);
+});
+
+test("preferred history period is functional, no automatic requests and pending old scope is dropped", async () => {
+  const card=new Card(),calls=[],pending=[];
+  card.setConfig({history_hours:168,bands:["24ghz"]});
+  card.hass={states:{"sensor.channel":channel},callWS:msg=>new Promise(resolve=>{calls.push(msg);pending.push(resolve);})};
+  assert.equal(calls.length,0);
+  assert.match(card.shadowRoot.innerHTML,/data-history-hours="168" class="history-default"[^>]*>Verlauf laden · 7 Tage/);
+  const old=card._loadHistory(historyKey,168);
+  assert.equal(Date.parse(calls[0].end_time)-Date.parse(calls[0].start_time),7*86400000);
+  card.setConfig({show_history:false});
+  pending[0]({"sensor.channel":[row(Date.parse(calls[0].start_time)/1000,6)]});
+  await old;
+  await card._loadHistory(historyKey,24);
+  assert.equal(calls.length,1);
+  assert.equal(card._history.size,0);
+  assert.doesNotMatch(card.shadowRoot.innerHTML,/class="history-panel"|Verlauf nicht geladen oder nicht verfügbar/);
+  card.setConfig({history_hours:24});
+  assert.match(card.shadowRoot.innerHTML,/Verlauf laden · 24 Stunden/);
+  assert.equal(calls.length,1);
+});
+
+test("filtered-out state updates do not redraw selected card but a new selected router is detected", () => {
+  const card=new Card();
+  card.setConfig({routers:["fritz.box"],bands:["24ghz"]});
+  const hidden={...channel,attributes:{...channel.attributes,router_host:"repeater.box"}};
+  card.hass={states:{channel,hidden}};
+  card.shadowRoot.innerHTML="unchanged";
+  card.hass={states:{channel,hidden:{...hidden,state:"11"}}};
+  assert.equal(card.shadowRoot.innerHTML,"unchanged");
+  card.hass={states:{channel:{...channel,state:"11"},hidden}};
+  assert.notEqual(card.shadowRoot.innerHTML,"unchanged");
+});
+
+test("visual editor is registered, renders before discovery and preserves an offline selection", () => {
+  assert.ok(Editor);
+  const old=global.document;
+  global.document={createElement:name=>{assert.equal(name,"fritzbox-wlan-card-editor");return new Editor();}};
+  try {
+    const editor=Card.getConfigElement();
+    assert.match(editor.shadowRoot.innerHTML,/Alle Router automatisch anzeigen/);
+    editor.setConfig({type:"custom:fritzbox-wlan-card",routers:["offline.box"],title:"Test"});
+    editor.hass={states:{channel}};
+    const html=editor.shadowRoot.innerHTML;
+    assert.match(html,/offline\.box \(derzeit nicht gefunden\)/);
+    assert.match(html,/data-router-host="offline.box" checked/);
+    assert.match(html,/data-router-host="fritz.box"/);
+  } finally {global.document=old;}
+});
+
+test("editor emits full config-changed events and preserves HA layout/visibility fields", () => {
+  const editor=new Editor(),events=[];
+  const old=global.CustomEvent;
+  global.CustomEvent=class {constructor(type,options){this.type=type;Object.assign(this,options);}};
+  editor.dispatchEvent=event=>events.push(event);
+  try {
+    editor.setConfig({type:"custom:fritzbox-wlan-card",title:"Start",grid_options:{columns:12},visibility:[{condition:"state",entity:"sensor.test",state:"on"}]});
+    editor.hass={states:{channel}};
+    const change=target=>editor.shadowRoot.handlers.change({target});
+    change({dataset:{field:"all_routers"},checked:false});
+    assert.deepEqual(events.at(-1).detail.config.routers,["fritz.box"]);
+    change({dataset:{routerHost:"fritz.box"},checked:false});
+    assert.deepEqual(events.at(-1).detail.config.routers,[]);
+    change({dataset:{field:"all_routers"},checked:true});
+    assert.equal(events.at(-1).detail.config.routers,null);
+    change({dataset:{bandKey:"6ghz"},checked:false});
+    change({dataset:{field:"history_hours"},value:"168"});
+    change({dataset:{field:"layout"},value:"detailed"});
+    change({dataset:{field:"show_report"},checked:false});
+    change({dataset:{field:"title"},value:"Meine Ansicht"});
+    const event=events.at(-1);
+    assert.equal(event.type,"config-changed");assert.equal(event.bubbles,true);assert.equal(event.composed,true);
+    assert.deepEqual(event.detail.config.bands,["24ghz","5ghz"]);
+    assert.equal(event.detail.config.history_hours,168);assert.equal(event.detail.config.layout,"detailed");
+    assert.equal(event.detail.config.show_report,false);assert.equal(event.detail.config.title,"Meine Ansicht");
+    assert.equal(event.detail.config.type,"custom:fritzbox-wlan-card");
+    assert.deepEqual(event.detail.config.grid_options,{columns:12});
+    assert.equal(event.detail.config.visibility[0].entity,"sensor.test");
+    const card=new Card();card.setConfig(event.detail.config);card.hass={states:{channel}};
+    assert.match(card.shadowRoot.innerHTML,/Meine Ansicht/);
+    assert.doesNotMatch(card.shadowRoot.innerHTML,/<textarea data-diagnosis-report/);
+  } finally {global.CustomEvent=old;}
+});
+
+test("editor avoids unrelated rerenders, reports invalid config safely and escapes router labels", () => {
+  const editor=new Editor();
+  editor.hass={states:{channel}};
+  editor.shadowRoot.innerHTML="unchanged";
+  editor.hass={states:{channel:{...channel,state:"11"},unrelated:{state:"1"}}};
+  assert.equal(editor.shadowRoot.innerHTML,"unchanged");
+  editor.hass={states:{channel,other:{...channel,attributes:{...channel.attributes,router_host:'<script>host</script>'}}}};
+  assert.doesNotMatch(editor.shadowRoot.innerHTML,/<script>/);
+  assert.match(editor.shadowRoot.innerHTML,/&lt;script&gt;host/);
+  editor.setConfig({bands:["invalid"]});
+  assert.match(editor.shadowRoot.innerHTML,/role="alert"/);
+  editor.setConfig({bands:["5ghz"],title:'<img src=x>'});
+  assert.doesNotMatch(editor.shadowRoot.innerHTML,/<img src=x>/);
+  assert.match(editor.shadowRoot.innerHTML,/&lt;img src=x&gt;/);
+});
+
+test("two cards use independent configuration and never mutate the supplied YAML arrays", () => {
+  const a=new Card(), b=new Card();
+  const config={routers:["http://fritz.box/"],bands:["24ghz","24ghz"],show_history:false};
+  a.setConfig(config);
+  b.setConfig({routers:["repeater.box"],bands:["5ghz"],layout:"detailed"});
+  const hass={states:{channel,repeater:{...channel,attributes:{...channel.attributes,router_host:"repeater.box",frequency_band:"5 GHz"}}}};
+  a.hass=hass;b.hass=hass;
+  assert.deepEqual(config.routers,["http://fritz.box/"]);
+  assert.deepEqual(config.bands,["24ghz","24ghz"]);
+  assert.deepEqual(a._discoverRouters().map(r=>r.host),["fritz.box"]);
+  assert.deepEqual(b._discoverRouters().map(r=>r.host),["repeater.box"]);
+  assert.doesNotMatch(a.shadowRoot.innerHTML,/class="history-panel"/);
+  assert.match(b.shadowRoot.innerHTML,/class="history-panel"/);
+  assert.match(b.shadowRoot.innerHTML,/class="live-details"[^>]* open/);
+});
+
+test("title input updates preview without replacing the editor input or emitting twice on blur", () => {
+  const editor=new Editor(),events=[];
+  const old=global.CustomEvent;
+  global.CustomEvent=class {constructor(type,options){this.type=type;Object.assign(this,options);}};
+  editor.dispatchEvent=event=>events.push(event);
+  try {
+    editor.setConfig({type:"custom:fritzbox-wlan-card",title:"A"});
+    editor.shadowRoot.innerHTML="unchanged";
+    const target={dataset:{field:"title"},value:"AB"};
+    editor.shadowRoot.handlers.input({target});
+    editor.shadowRoot.handlers.change({target});
+    assert.equal(events.length,1);
+    assert.equal(events[0].detail.config.title,"AB");
+    assert.equal(editor.shadowRoot.innerHTML,"unchanged");
+  } finally {global.CustomEvent=old;}
 });

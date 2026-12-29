@@ -16,6 +16,7 @@ Home-Assistant-Integration zur Anzeige der WLAN-Kanalbelegung und Funkumgebung e
 - Einstellbare WLAN-Überwachung pro Router einschließlich Abfrageintervall, Warnschwelle, Messfenster, getrennten TX-/RX-Durchschnitts- und Spitzenwerten sowie optionalen Home-Assistant-Benachrichtigungen.
 - Intelligente WLAN-Diagnose mit eigenem Diagnose-Sensor pro Frequenzband, Hinweisen zu Netzdichte, AVM-Einzelwerten, Kanalflags, 2,4-GHz-Referenzmodell, Mesh-Unterschieden und dokumentierten Kanalwechsel-Häufungen.
 - WLAN-Langzeitanalyse je Router und Frequenzband über 24 Stunden oder sieben Tage: historische TX-/RX- und Umgebungsindex-Stundenmittel, Spitzenwerte, dokumentierte Kanalwechsel und automatische Zusammenfassung auf Grundlage der vorhandenen Recorder-Historie.
+- Visueller Lovelace-Karteneditor mit Router- und Frequenzband-Auswahl, kompaktem oder ausführlichem Layout, Sichtbarkeit einzelner Bereiche und bevorzugtem Verlaufszeitraum.
 - Eigene Lovelace-Karte mit Kanaldiagrammen, Messkurven und Vergleich der eingerichteten FRITZ!Box-/Mesh-Knoten; die Spalten passen sich der verfügbaren Kartenbreite an.
 - Lokale Abfrage im Heimnetz; keine externe Cloud-Verbindung ist für den Datenabruf vorgesehen.
 
@@ -145,7 +146,9 @@ Die Ressource steht zur Verfügung, sobald die Integration geladen wurde.
 
 ### Karte hinzufügen
 
-Eine manuelle Karte hinzufügen und diesen YAML-Inhalt verwenden:
+Ab v0.14.0 kann die Karte über **Dashboard bearbeiten → Karte hinzufügen → FRITZ!Box WLAN-Kanalbelegung** ausgewählt und direkt im visuellen Karteneditor eingerichtet werden. Für bestehende Karten steht der Editor nach einem Neuladen des Dashboards zur Verfügung.
+
+Alternativ eine manuelle Karte hinzufügen und diesen YAML-Inhalt verwenden:
 
 ```yaml
 type: custom:fritzbox-wlan-card
@@ -153,6 +156,52 @@ title: FRITZ!Box WLAN-Kanalbelegung
 ```
 
 Die Karte erkennt die Router anhand der Attribute der Integration-Sensoren automatisch. Sie zeigt die verfügbaren Frequenzbänder, Kanalbelegung, Kanalbreite, Fremdnetze und – sofern vorhanden – Airtime-Messwerte. Sie zeigt zusätzlich Kanalempfehlung, Umgebungsindex, Auslastungshinweis, das gleitende TX-/RX-Fenster mit Durchschnitt und Spitze sowie die aufklappbare WLAN-Umgebungsliste an. Bei einem schmalen Dashboard passen sich die Spalten an die Kartenbreite an. Nach dem Update kann ein Neuladen des Browsers erforderlich sein.
+
+### Karte individuell konfigurieren (ab v0.14.0)
+
+Im Karteneditor lassen sich die Geräte, Frequenzbänder und Bereiche unabhängig für jede Karte einstellen. Das ermöglicht beispielsweise zwei Karten mit unterschiedlichen Routern oder eine kompakte Smartphone-Ansicht neben einer ausführlichen Diagnoseansicht. Die Optionen gehören zur Dashboard-Karte; sie ändern weder die Integrationseinstellungen noch die Routerkonfiguration.
+
+| YAML-Option | Standard | Bedeutung |
+|---|---|---|
+| `title` | FRITZ!Box WLAN-Kanalbelegung | Kartentitel; leerer Text blendet ihn aus |
+| `routers` | `null` | Alle automatisch erkannten Router; alternativ Liste der Routeradressen |
+| `bands` | `[24ghz, 5ghz, 6ghz]` | Ausgewählte Frequenzbänder |
+| `layout` | `compact` | `compact` = Live-Details zunächst eingeklappt; `detailed` = geöffnet, größere Mindestspaltenbreite |
+| `show_diagnosis` | `true` | Diagnosebewertung und Übersicht |
+| `show_report` | `true` | Kopierbarer Diagnosebericht |
+| `show_mesh` | `true` | Mesh-Vergleich (auch im Diagnosebericht) |
+| `show_analysis` | `true` | Umgebungsindex, Auslastungshinweis und gleitende Werte |
+| `show_recommendations` | `true` | Kanalempfehlung und konkreter Alternativkanal in Diagnose und Bericht |
+| `show_channel_chart` | `true` | Live-Kanaldiagramm |
+| `show_airtime_chart` | `true` | Live-Airtime-Diagramm |
+| `show_environment` | `true` | WLAN-Umgebungsliste und Referenzmodell |
+| `show_history` | `true` | WLAN-Langzeitanalyse und geladene Verlaufsergebnisse im Bericht |
+| `history_hours` | `24` | Bevorzugte Schaltfläche für den Verlauf (`24` oder `168` Stunden) |
+
+Beispiel für eine kompakte Ansicht nur einer FRITZ!Box und zweier Frequenzbänder:
+
+```yaml
+type: custom:fritzbox-wlan-card
+title: WLAN kompakt
+routers:
+  - fritz.box
+bands:
+  - 24ghz
+  - 5ghz
+layout: compact
+show_mesh: false
+show_report: false
+show_environment: false
+show_channel_chart: true
+show_airtime_chart: false
+history_hours: 168
+```
+
+Routeradressen entsprechen dem Attribut `router_host` (mit oder ohne HTTP(S)-Präfix und abschließenden Schrägstrichen). Der visuelle Editor zeigt automatisch die gefundenen Adressen an. Eine manuell ausgewählte, aktuell nicht gefundene Adresse bleibt erhalten; `routers: []` oder `bands: []` zeigt absichtlich keine Daten, statt unbemerkt auf alle Router oder Bänder zurückzufallen. `routers: null` aktiviert wieder die automatische Auswahl.
+
+Die Filter gelten für alle dargestellten Bereiche und Verlaufsabfragen der Karte. Die Sichtbarkeitsschalter sind reine Anzeigeoptionen, keine Sicherheits- oder Entitätsfilter für Home Assistant. Der Diagnosebericht kann trotz ausgeblendeter Live-Diagramme weiterhin deren verfügbare numerische Kennwerte enthalten. Der Standardzeitraum hebt die bevorzugte Lade-Schaltfläche hervor; die Recorder-Abfrage startet erst durch Anklicken. Das Ausblenden des Verlaufs oder eine Änderung des Gerätes-/Bandumfangs verwirft den temporären Verlaufscache. Schmale Karten passen ihre Spalten an die Kartenbreite an und Diagramme können horizontal gescrollt werden.
+
+Bestehende Karten, die nur `type` und `title` enthalten, behalten alle bisherigen Bereiche und die kompakte Standardansicht. Bestehende Entitäts-IDs, Überwachungsoptionen und Recorder-Daten bleiben unverändert.
 
 ## Verlaufsdiagramme
 

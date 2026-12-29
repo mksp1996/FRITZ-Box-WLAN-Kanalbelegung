@@ -1,10 +1,102 @@
 /* FRITZ!Box WLAN custom Lovelace card - no third-party frontend dependencies. */
-const CARD_VERSION = "0.13.0";
+const CARD_VERSION = "0.14.0";
 const DIAGNOSIS_STATES = ["Auffällig", "Beobachten", "Unauffällig", "Nicht bewertbar"];
 const MESH_DIFFERENCE = 30;
 const CHANNEL_CHANGE_REVIEW = 3;
 const HISTORY_HOUR = 3600;
 const HISTORY_METRICS = [["tx", "Senden", "%"], ["rx", "Empfangen", "%"], ["index", "Umgebungsindex", "Punkte"]];
+
+const WLAN_BANDS = [["24ghz","2,4 GHz"],["5ghz","5 GHz"],["6ghz","6 GHz"]];
+const CARD_SECTIONS = [
+  ["show_diagnosis","WLAN-Diagnose"],
+  ["show_report","Diagnosebericht"],
+  ["show_mesh","Mesh-Vergleich"],
+  ["show_analysis","Analysewerte (Index, Warnung, Mittelwerte)"],
+  ["show_recommendations","Kanalempfehlungen"],
+  ["show_channel_chart","Kanaldiagramm"],
+  ["show_airtime_chart","Live-Airtime-Diagramm"],
+  ["show_environment","WLAN-Umgebungsliste"],
+  ["show_history","WLAN-Langzeitanalyse"]
+];
+const CARD_DEFAULTS = {
+  title:"FRITZ!Box WLAN-Kanalbelegung",
+  layout:"compact", routers:null, bands:WLAN_BANDS.map(([key])=>key),
+  history_hours:24, ...Object.fromEntries(CARD_SECTIONS.map(([key])=>[key,true]))
+};
+
+function normalizeRouterHost(value) {
+  return typeof value==="string"?value.trim().replace(/^https?:\/\//i,"").replace(/\/+$/,""):"";
+}
+
+function escapeWlan(value) {
+  return String(value ?? "").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function normalizeWlanConfig(config={}) {
+  if (!config || typeof config!=="object" || Array.isArray(config)) throw new Error("Ungültige WLAN-Kartenkonfiguration.");
+  const result={...CARD_DEFAULTS,...config};
+  if (typeof result.title!=="string") throw new Error("title muss Text sein.");
+  if (!["compact","detailed"].includes(result.layout)) throw new Error("layout muss compact oder detailed sein.");
+  if (![24,168].includes(result.history_hours)) throw new Error("history_hours muss 24 oder 168 sein.");
+  if (result.routers!==null) {
+    if (!Array.isArray(result.routers)||result.routers.some(host=>!normalizeRouterHost(host))) throw new Error("routers muss eine Liste von Routeradressen oder null sein.");
+    result.routers=[...new Set(result.routers.map(normalizeRouterHost))];
+  }
+  if (!Array.isArray(result.bands)||result.bands.some(key=>!WLAN_BANDS.some(([known])=>key===known))) throw new Error("bands muss eine Liste aus 24ghz, 5ghz und 6ghz sein.");
+  result.bands=[...new Set(result.bands)];
+  for (const [key] of CARD_SECTIONS) {
+    if (typeof result[key]!=="boolean") throw new Error(key+" muss true oder false sein.");
+  }
+  return result;
+}
+
+function isSelectedWlanState(state, config) {
+  const a=state?.attributes;
+  const host=normalizeRouterHost(a?.router_host);
+  const band=WLAN_BANDS.find(([,label])=>label===a?.frequency_band)?.[0];
+  return Boolean(host&&band&&(!config.routers||config.routers.includes(host))&&config.bands.includes(band));
+}
+
+function wlanRouterHosts(hass, config) {
+  const selected=new Set();
+  for (const state of Object.values(hass?.states||{})) {
+    const a=state?.attributes;
+    const host=normalizeRouterHost(a?.router_host);
+    if (host&&WLAN_BANDS.some(([,label])=>label===a?.frequency_band)&&(!config?.routers||config.routers.includes(host))) selected.add(host);
+  }
+  return [...selected].sort((a,b)=>a.localeCompare(b,undefined,{numeric:true}));
+}
+
+function discoverWlanRouters(hass, config) {
+    if (!hass?.states) return [];
+    const bands = Object.fromEntries(WLAN_BANDS.map(([key,label])=>[label,key]));
+    const routers = new Map();
+    for (const [entityId, state] of Object.entries(hass.states)) {
+      const a = state.attributes || {};
+      if (!a.router_host || !a.frequency_band) continue;
+      if (!Object.hasOwn(bands,a.frequency_band)) continue;
+      const bandKey = bands[a.frequency_band];
+      const host = normalizeRouterHost(a.router_host);
+      if (!host || (config?.routers && !config.routers.includes(host))) continue;
+      if (!routers.has(host)) routers.set(host, { host, name: host, bands: {} });
+      const router = routers.get(host);
+      router.name = a.friendly_name || router.name;
+      if (config && !config.bands.includes(bandKey)) continue;
+      const band = router.bands[bandKey] ||= {};
+      if (a.connection_ok === false) router.connectionError = true;
+      if (Array.isArray(a.channels)) {
+        Object.assign(band, { entityId, state, attributes: a });
+        (band.historyIds ||= {}).channel = entityId;
+      }
+      if (["tx", "rx"].includes(a.measurement)) (band.historyIds ||= {})[a.measurement] = entityId;
+      if (a.analysis_metric === "current_index") (band.historyIds ||= {}).index = entityId;
+      if (Array.isArray(a.airtime_samples)) band.airtime = { entityId, state, attributes: a };
+      if (["recommended_channel", "current_index", "airtime_warning", "tx_average", "rx_average", "tx_peak", "rx_peak", "scan_count", "strongest_signal_dbm", "diagnosis_status"].includes(a.analysis_metric)) {
+        (band.analysis ||= {})[a.analysis_metric] = state;
+      }
+    }
+    return [...routers.values()].sort((a, b) => a.host.localeCompare(b.host, undefined, { numeric: true }));
+  }
 
 class FritzboxWlanCard extends HTMLElement {
   constructor() {
@@ -13,6 +105,8 @@ class FritzboxWlanCard extends HTMLElement {
     this._scanFilters = new Map();
     this._scanOpen = new Set();
     this._detailOpen = new Set();
+    this._detailClosed = new Set();
+    this._resetLiveDetails = false;
     this._history = new Map();
     this.shadowRoot.addEventListener?.("click", event => {
       const {historyKey, historyHours} = event.target?.dataset || {};
@@ -30,11 +124,21 @@ class FritzboxWlanCard extends HTMLElement {
       this._render();
     });
     this._hass = null;
-    this._config = { title: "FRITZ!Box WLAN-Kanalbelegung" };
+    this._config = normalizeWlanConfig();
   }
 
   setConfig(config) {
-    this._config = { title: "FRITZ!Box WLAN-Kanalbelegung", ...config };
+    const next=normalizeWlanConfig(config);
+    const previous=this._config;
+    if (previous.layout!==next.layout) {
+      this._resetLiveDetails=true;
+      for (const set of [this._detailOpen,this._detailClosed]) {
+        for (const key of set) if (key!=="report") set.delete(key);
+      }
+    }
+    const scope=c=>JSON.stringify([c.routers,c.bands,c.show_history,c.history_hours]);
+    if (scope(previous)!==scope(next)) this._history.clear();
+    this._config=next;
     this._render();
   }
 
@@ -44,51 +148,30 @@ class FritzboxWlanCard extends HTMLElement {
     const next = hass?.states;
     this._hass = hass;
     // Ignore unrelated HA state updates so browsing the scan list stays smooth.
-    const relevant = state => state?.attributes?.router_host && state.attributes.frequency_band;
+    const relevant = state => isSelectedWlanState(state,this._config);
     if (previous && next && previousHass.connection === hass.connection && previousHass.config?.time_zone === hass.config?.time_zone) {
       const changed = Object.entries(next).some(([id,state]) => (relevant(state) || relevant(previous[id])) && previous[id] !== state)
         || Object.entries(previous).some(([id,state])=>relevant(state) && !(id in next));
-      if (!changed) return;
+      if (!changed) {
+        const hosts=h=>JSON.stringify(wlanRouterHosts(h,this._config));
+        if (hosts(previousHass)===hosts(hass)) return;
+      }
     }
     this._render();
   }
 
   getCardSize() { return 7; }
 
-  static getStubConfig() { return { title: "FRITZ!Box WLAN-Kanalbelegung" }; }
+  static getStubConfig() { return { title: CARD_DEFAULTS.title }; }
+  static getConfigElement() { return document.createElement("fritzbox-wlan-card-editor"); }
 
-  _discoverRouters() {
-    if (!this._hass?.states) return [];
-    const bands = { "2,4 GHz": "24ghz", "5 GHz": "5ghz", "6 GHz": "6ghz" };
-    const routers = new Map();
-    for (const [entityId, state] of Object.entries(this._hass.states)) {
-      const a = state.attributes || {};
-      if (!a.router_host || !a.frequency_band) continue;
-      const bandKey = bands[a.frequency_band];
-      if (!bandKey) continue;
-      const host = String(a.router_host).replace(/^https?:\/\//, "").replace(/\/$/, "");
-      if (!routers.has(host)) routers.set(host, { host, name: host, bands: {} });
-      const router = routers.get(host);
-      router.name = a.friendly_name || router.name;
-      const band = router.bands[bandKey] ||= {};
-      if (a.connection_ok === false) router.connectionError = true;
-      if (Array.isArray(a.channels)) {
-        Object.assign(band, { entityId, state, attributes: a });
-        (band.historyIds ||= {}).channel = entityId;
-      }
-      if (["tx", "rx"].includes(a.measurement)) (band.historyIds ||= {})[a.measurement] = entityId;
-      if (a.analysis_metric === "current_index") (band.historyIds ||= {}).index = entityId;
-      if (Array.isArray(a.airtime_samples)) band.airtime = { entityId, state, attributes: a };
-      if (["recommended_channel", "current_index", "airtime_warning", "tx_average", "rx_average", "tx_peak", "rx_peak", "scan_count", "strongest_signal_dbm", "diagnosis_status"].includes(a.analysis_metric)) {
-        (band.analysis ||= {})[a.analysis_metric] = state;
-      }
-    }
-    return [...routers.values()].sort((a, b) => a.host.localeCompare(b.host, undefined, { numeric: true }));
+  _liveDetailsOpen(key) {
+    return this._detailOpen.has(key)||(!this._detailClosed.has(key)&&this._config.layout==="detailed");
   }
 
-  _esc(value) {
-    return String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  }
+  _discoverRouters() { return discoverWlanRouters(this._hass,this._config); }
+
+  _esc(value) { return escapeWlan(value); }
 
   _usable(state) {
     return state && !["unknown", "unavailable"].includes(state.state) && state.attributes?.connection_ok !== false;
@@ -126,7 +209,7 @@ class FritzboxWlanCard extends HTMLElement {
     const current = a.current_channel ?? band.state.state;
     const widthMHz = a.channel_width_mhz;
     const foreign = a.foreign_network_count;
-    return `<div class="chart-wrap"><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${bandLabel} Kanalbelegung">${grid}${bars}</svg></div>
+    return `<div class="chart-wrap" data-chart-kind="channel"><svg viewBox="0 0 ${width} ${height}" role="img" aria-label="${bandLabel} Kanalbelegung">${grid}${bars}</svg></div>
       <div class="stats"><span>Aktueller Kanal <b>${this._esc(current ?? "–")}</b></span><span>Kanalbreite <b>${this._esc(widthMHz ? `${widthMHz} MHz` : "–")}</b></span><span>Fremdnetze <b>${this._esc(foreign ?? "–")}</b></span></div>`;
   }
 
@@ -139,12 +222,12 @@ class FritzboxWlanCard extends HTMLElement {
     const path=key=>samples.map((v,i)=>`${i?'L':'M'} ${x(i).toFixed(1)} ${y(v[key]).toFixed(1)}`).join(' ');
     const grid=[0,25,50,75,100].map(v=>`<line x1="${l}" y1="${y(v)}" x2="${w-r}" y2="${y(v)}" class="grid"/><text x="${l-7}" y="${y(v)+4}" class="tick" text-anchor="end">${v}%</text>`).join('');
     const last=samples[samples.length-1];
-    return `<div class="airtime-title">Funkauslastung (AVM-Messwerte)</div><div class="chart-wrap"><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Zeitverlauf der Funkauslastung">${grid}<path d="${path('tx_percent')}" class="line tx"/><path d="${path('rx_percent')}" class="line rx"/></svg></div><div class="legend"><span><i class="key txkey"></i>FRITZ!Box gesendet: ${Number(last.tx_percent).toFixed(1)}%</span><span><i class="key rxkey"></i>Empfangen / Fremdsignale: ${Number(last.rx_percent).toFixed(1)}%</span></div><div class="stats"><span>Gesamt <b>${Number(last.total_percent).toFixed(1)}%</b></span><span>${samples.length} Messpunkte</span></div>`;
+    return `<div class="airtime-title">Funkauslastung (AVM-Messwerte)</div><div class="chart-wrap" data-chart-kind="airtime"><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Zeitverlauf der Funkauslastung">${grid}<path d="${path('tx_percent')}" class="line tx"/><path d="${path('rx_percent')}" class="line rx"/></svg></div><div class="legend"><span><i class="key txkey"></i>FRITZ!Box gesendet: ${Number(last.tx_percent).toFixed(1)}%</span><span><i class="key rxkey"></i>Empfangen / Fremdsignale: ${Number(last.rx_percent).toFixed(1)}%</span></div><div class="stats"><span>Gesamt <b>${Number(last.total_percent).toFixed(1)}%</b></span><span>${samples.length} Messpunkte</span></div>`;
   }
 
   _analysis(band) {
     const analysis = band?.analysis;
-    if (!analysis) return "";
+    if (!analysis || (!this._config.show_analysis&&!this._config.show_recommendations)) return "";
     const recommendation = analysis.recommended_channel;
     const index = analysis.current_index;
     const warning = analysis.airtime_warning;
@@ -189,10 +272,10 @@ class FritzboxWlanCard extends HTMLElement {
       ${this._usable(analysis.tx_average) ? `<span>${this._esc(analysis.tx_average.attributes?.airtime_observations ?? "–")}/${this._esc(analysis.tx_average.attributes?.window_polls ?? "–")} Abrufe</span>` : ""}
     </div>` : "";
     return `<div class="analysis">
-      <div class="analysis-item"><span class="analysis-label">Kanalempfehlung</span>${recommendationText}</div>
-      <div class="analysis-item"><span class="analysis-label">Umgebungsindex</span>${indexText}<span>Netzdichte, keine gemessene WLAN-Qualität</span></div>
+      ${this._config.show_recommendations?`<div class="analysis-item"><span class="analysis-label">Kanalempfehlung</span>${recommendationText}</div>`:""}
+      ${this._config.show_analysis?`<div class="analysis-item"><span class="analysis-label">Umgebungsindex</span>${indexText}<span>Netzdichte, keine gemessene WLAN-Qualität</span></div>
       <div class="analysis-item ${validWarning && warning.state === "Erhöht" ? "high" : ""}"><span class="analysis-label">Auslastungshinweis</span><b>${warningText}</b></div>
-      ${stats}
+      ${stats}`:""}
     </div>`;
   }
 
@@ -357,7 +440,7 @@ class FritzboxWlanCard extends HTMLElement {
   }
 
   async _loadHistory(key, hours) {
-    if (![24,168].includes(hours)) return;
+    if (!this._config.show_history||![24,168].includes(hours)) return;
     const routerBand=this._discoverRouters().flatMap(router=>Object.entries(router.bands).map(([bandKey,band])=>[JSON.stringify([router.host,bandKey]),band])).find(([k])=>k===key)?.[1];
     const ids=this._historyIds(routerBand);
     if (!Object.keys(ids).length) return;
@@ -422,7 +505,7 @@ class FritzboxWlanCard extends HTMLElement {
     }).join("");
     const paths=metrics.map(({kind,label,series})=>(series?.buckets||[]).filter(bucket=>bucket.mean!==null).map(bucket=>
       `<line x1="${x(bucket.start).toFixed(2)}" x2="${x(bucket.end).toFixed(2)}" y1="${y(bucket.mean).toFixed(2)}" y2="${y(bucket.mean).toFixed(2)}" class="history-line ${kind}"><title>${label}: Ø ${bucket.mean.toFixed(1)} ${unit} · ${this._esc(this._historyTime(bucket.start))}–${this._esc(this._historyTime(bucket.end))} · ${Math.round(bucket.seconds/(bucket.end-bucket.start)*100)} % gültige Zustandsdauer</title></line>`).join("")).join("");
-    return `<div class="chart-wrap history-chart"><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Stundenmittel ${this._esc(metrics.map(m=>m.label).join(" und "))}">${grid}${paths}${ticks}</svg></div>
+    return `<div class="chart-wrap history-chart" data-chart-kind="history-${metrics[0].kind}"><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Stundenmittel ${this._esc(metrics.map(m=>m.label).join(" und "))}">${grid}${paths}${ticks}</svg></div>
       <div class="legend">${metrics.map(({kind,label})=>`<span><i class="key ${kind}key"></i>${label}</span>`).join("")}</div>`;
   }
 
@@ -451,12 +534,14 @@ class FritzboxWlanCard extends HTMLElement {
   }
 
   _historyPanel(band,host,bandKey) {
+    if (!this._config.show_history) return "";
     const ids=this._historyIds(band);
     if (!Object.keys(ids).length) return "";
     const key=JSON.stringify([host,bandKey]), escapedKey=this._esc(key);
     const entry=this._historyEntry(band,host,bandKey);
-    const controls=[24,168].map(hours=>`<button type="button" data-history-key="${escapedKey}" data-history-hours="${hours}" aria-pressed="${entry?.hours===hours}" ${entry?.loading&&entry.hours===hours?"disabled":""}>${hours===24?"24 Stunden":"7 Tage"}</button>`).join("");
-    let body='<div class="scan-note">Zeitraum wählen, um den gespeicherten Verlauf abzurufen.</div>';
+    const preferred=this._config.history_hours;
+    const controls=[preferred,preferred===24?168:24].map(hours=>`<button type="button" data-history-key="${escapedKey}" data-history-hours="${hours}" class="${!entry&&hours===preferred?"history-default":""}" aria-pressed="${entry?.hours===hours}" ${entry?.loading&&entry.hours===hours?"disabled":""}>${!entry&&hours===preferred?"Verlauf laden · ":""}${hours===24?"24 Stunden":"7 Tage"}</button>`).join("");
+    let body='<div class="scan-note">Noch nicht geladen. Zeitraum wählen, um den gespeicherten Verlauf abzurufen.</div>';
     if (entry?.loading) body='<div class="scan-note" role="status">Verlauf wird geladen …</div>';
     else if (entry?.error) body='<div class="scan-note" role="status">Verlauf konnte nicht geladen werden. Prüfe History/Recorder und Zugriffsrechte; erneut Zeitraum wählen.</div>';
     else if (entry?.series) {
@@ -524,7 +609,7 @@ class FritzboxWlanCard extends HTMLElement {
     const malformed=!Array.isArray(a.diagnosis_reasons)||!Array.isArray(a.diagnosis_missing)||rawReasons.some(code=>!Object.hasOwn(reasonMap,code))||rawMissing.some(code=>!Object.hasOwn(missingMap,code));
     if (malformed) missing.push("Diagnosedaten unvollständig");
     const actions=[...new Set(reasons.map(code=>reasonMap[code][1]))];
-    if (candidate!==null && Number.isInteger(candidate) && candidate>0) {
+    if (this._config.show_recommendations && candidate!==null && Number.isInteger(candidate) && candidate>0) {
       const flags=[a.diagnosis_candidate_dfs===true?"DFS gemeldet":a.diagnosis_candidate_dfs!==false?"DFS unbekannt":null,
         a.diagnosis_candidate_interference!==false?"Störungsstatus nicht ausdrücklich frei":null].filter(Boolean);
       actions.push(`Kanal ${candidate} als Alternative prüfen${flags.length?` (${flags.join(", ")})`:""}; kein Nachweis einer Verbesserung.`);
@@ -604,6 +689,7 @@ class FritzboxWlanCard extends HTMLElement {
   }
 
   _historyEntry(band,host,bandKey) {
+    if (!this._config.show_history) return null;
     const entry=this._history.get(JSON.stringify([host,bandKey]));
     if (!entry || entry.signature!==JSON.stringify(this._historyIds(band)) || entry.source!==this._hass?.connection) return null;
     return entry;
@@ -625,6 +711,7 @@ class FritzboxWlanCard extends HTMLElement {
   }
 
   _diagnosisReport(routers,labels) {
+    if (!this._config.show_diagnosis&&!this._config.show_report) return "";
     const lines=["FRITZ!Box WLAN-Diagnose", "Aktuelle FRITZ!OS-Indikatoren; keine gemessene WLAN-Qualität.", ""];
     const counts=Object.fromEntries(DIAGNOSIS_STATES.map(s=>[s,0]));
     let unsupported=0;
@@ -653,24 +740,27 @@ class FritzboxWlanCard extends HTMLElement {
             else lines.push(`      ${metricLabel}: keine Verlaufsdaten`);
           }
           if (entry.series.channel?.seconds) lines.push(`      Dokumentierte Kanalwechsel: ${entry.series.channel.changes.length}`);
-        } else lines.push("    Verlauf nicht geladen oder nicht verfügbar.");
+        } else if (this._config.show_history) lines.push("    Verlauf nicht geladen oder nicht verfügbar.");
       }
       lines.push("");
     }
-    if (routers.length>1) {
+    if (this._config.show_mesh&&routers.length>1) {
       lines.push("Mesh-Vergleich (nicht synchronisierte Momentaufnahmen):");
       for (const [key,label] of labels) {
         const mesh=this._meshDiagnosis(routers,key);
         lines.push(`  ${label}: ${mesh.findings.length?mesh.findings.join("; "):mesh.comparisons?"Keine Differenz ab 30":"Nicht genügend vergleichbare Werte"}`);
       }
     }
-    lines.push("", "Kanalwechsel-Häufung und Mesh-Differenzen sind Prüfhilfen. Keine automatischen Router-Änderungen. Nicht aufgezeichnete Ausfälle sind nicht erkennbar.");
+    lines.push("", "Keine automatischen Router-Änderungen.");
+    if (this._config.show_mesh) lines.push("Mesh-Differenzen sind Prüfhilfen.");
+    if (this._config.show_history) lines.push("Kanalwechsel-Häufungen sind Prüfhilfen; nicht aufgezeichnete Ausfälle sind nicht erkennbar.");
     const summary=DIAGNOSIS_STATES.map(status=>`<span class="diagnosis-count">${this._diagnosisPill({status})}<b>${counts[status]}</b></span>`).join("");
-    return `<section class="diagnosis-overview"><div class="comparison-title">WLAN-Diagnose</div><div class="diagnosis-counts">${summary}</div>
-      <div class="diagnosis-note">Frequenzbänder je Router · ${unsupported} nicht gemeldet · keine automatische Änderung von WLAN-Einstellungen.</div>
-      <details class="diagnosis-report" data-detail-key="report"${this._detailOpen.has("report")?" open":""}><summary>Diagnosebericht anzeigen</summary>
-      <div class="diagnosis-note">Bericht mit aktuellen Indikatoren und bereits geladenen Verläufen. Text markieren und kopieren; Routeradressen vor dem Teilen prüfen.</div>
-      <textarea data-diagnosis-report readonly aria-label="Kopierbarer WLAN-Diagnosebericht" rows="12">${this._esc(lines.join("\n"))}</textarea></details></section>`;
+    return `<section class="diagnosis-overview">
+      ${this._config.show_diagnosis?`<div class="comparison-title">WLAN-Diagnose</div><div class="diagnosis-counts">${summary}</div>
+      <div class="diagnosis-note">Frequenzbänder je Router · ${unsupported} nicht gemeldet · keine automatische Änderung von WLAN-Einstellungen.</div>`:""}
+      ${this._config.show_report?`<details class="diagnosis-report" data-detail-key="report"${this._detailOpen.has("report")?" open":""}><summary>Diagnosebericht anzeigen</summary>
+      <div class="diagnosis-note">Bericht mit Indikatoren der ausgewählten Router und Frequenzbänder${this._config.show_history?" und bereits geladenen Verläufen":""}. Text markieren und kopieren; Routeradressen vor dem Teilen prüfen.</div>
+      <textarea data-diagnosis-report readonly aria-label="Kopierbarer WLAN-Diagnosebericht" rows="12">${this._esc(lines.join("\n"))}</textarea></details>`:""}</section>`;
   }
 
   _render() {
@@ -681,19 +771,24 @@ class FritzboxWlanCard extends HTMLElement {
       else this._scanOpen.delete(details.dataset.scanKey);
     }
     for (const details of this.shadowRoot.querySelectorAll?.("details[data-detail-key]") || []) {
-      if (details.open) this._detailOpen.add(details.dataset.detailKey);
-      else this._detailOpen.delete(details.dataset.detailKey);
+      const key=details.dataset.detailKey;
+      if (this._resetLiveDetails&&key!=="report") continue;
+      if (details.open) { this._detailOpen.add(key); this._detailClosed.delete(key); }
+      else { this._detailOpen.delete(key); this._detailClosed.add(key); }
     }
+    this._resetLiveDetails=false;
     const active=this.shadowRoot.activeElement;
     const focus = active?.dataset;
     const reportSelection=focus && Object.hasOwn(focus,"diagnosisReport")?[active.selectionStart,active.selectionEnd,active.scrollTop]:null;
     const scroll = new Map(Array.from(this.shadowRoot.querySelectorAll?.("div.scan-table-wrap[data-scan-key]") || [])
       .map(wrap=>[wrap.dataset.scanKey,[wrap.scrollTop,wrap.scrollLeft]]));
+    const chartKey=wrap=>JSON.stringify([wrap.closest("article[data-band-key]")?.dataset.bandKey,wrap.dataset.chartKind]);
+    const chartScroll=new Map(Array.from(this.shadowRoot.querySelectorAll?.("[data-chart-kind]")||[]).map(wrap=>[chartKey(wrap),wrap.scrollLeft]));
     const routers = this._discoverRouters();
-    const labels = [["24ghz", "2,4 GHz"], ["5ghz", "5 GHz"], ["6ghz", "6 GHz"]];
-    const comparison = routers.length ? `
+    const labels = WLAN_BANDS.filter(([key])=>this._config.bands.includes(key));
+    const comparison = this._config.show_mesh&&routers.length&&labels.length ? `
       <section class="comparison">
-        <div class="comparison-title">Frequenzband-Vergleich über alle Mesh-Geräte</div>
+        <div class="comparison-title">Frequenzband-Vergleich der ausgewählten Geräte</div>
         <div class="comparison-bands">${labels.map(([key, label]) => {
           const rows = routers.map(router => {
             const band = router.bands[key];
@@ -713,15 +808,23 @@ class FritzboxWlanCard extends HTMLElement {
         }).join("")}</div>
       </section>` : "";
 
-    const content = routers.length ? this._diagnosisReport(routers,labels) + comparison + routers.map(router => `
+    const content = routers.length&&labels.length ? this._diagnosisReport(routers,labels) + comparison + routers.map(router => `
       <section class="router">
         <div class="router-head"><div><div class="router-title">${this._esc(router.host)}</div><div class="sub">FRITZ!Box / Mesh-Knoten · ${router.connectionError ? "Verbindung gestört" : Object.values(router.bands).some(band => this._usable(band.state)) ? "Letzter Abruf erfolgreich" : "Keine aktuellen Kanaldaten"}</div></div><span class="dot ${router.connectionError ? "error" : Object.values(router.bands).some(band => this._usable(band.state)) ? "" : "unknown"}"></span></div>
         <div class="bands">${labels.map(([key, label]) => {
           const band = router.bands[key];
           const detailKey=JSON.stringify([router.host,key,"live"]);
-          return `<article class="band"><div class="band-head"><h3>${label}</h3>${this._usable(band?.state) ? `<span class="pill">${this._esc(band.attributes.channel_width_mhz ? `${band.attributes.channel_width_mhz} MHz` : "Band erkannt")}</span>` : `<span class="pill muted">Nicht verfügbar</span>`}</div>${this._diagnosisBand(band,key)}<details class="live-details" data-detail-key="${this._esc(detailKey)}"${this._detailOpen.has(detailKey)?" open":""}><summary>Live-Messwerte und WLAN-Umgebung</summary>${this._analysis(band)}${this._chart(band, label)}${this._airtimeChart(band)}${this._environment(band, router.host, key)}</details>${this._historyPanel(band, router.host, key)}</article>`;
+          const live=[
+            this._analysis(band),
+            this._config.show_channel_chart?this._chart(band,label):"",
+            this._config.show_airtime_chart?this._airtimeChart(band):"",
+            this._config.show_environment?this._environment(band,router.host,key):""
+          ].join("");
+          return `<article class="band" data-band-key="${this._esc(JSON.stringify([router.host,key]))}"><div class="band-head"><h3>${label}</h3>${this._usable(band?.state) ? `<span class="pill">${this._esc(band.attributes.channel_width_mhz ? `${band.attributes.channel_width_mhz} MHz` : "Band erkannt")}</span>` : `<span class="pill muted">Nicht verfügbar</span>`}</div>${this._config.show_diagnosis?this._diagnosisBand(band,key):""}${live?`<details class="live-details" data-detail-key="${this._esc(detailKey)}"${this._liveDetailsOpen(detailKey)?" open":""}><summary>Live-Messwerte und WLAN-Umgebung</summary>${live}</details>`:""}${this._historyPanel(band,router.host,key)}</article>`;
         }).join("")}</div>
-      </section>`).join("") : `<div class="empty global">Noch keine FRITZ!Box-Kanaldaten gefunden. Prüfe, ob die Integration geladen ist und die Kanal-Sensoren Attribute wie <code>router_host</code> und <code>channels</code> besitzen.</div>`;
+      </section>`).join("") : !labels.length ? '<div class="empty global">Keine Frequenzbänder ausgewählt. Kartenkonfiguration bearbeiten.</div>' :
+      this._config.routers!==null ? '<div class="empty global">Keine ausgewählten Router gefunden. Kartenkonfiguration und Integration prüfen.</div>' :
+      `<div class="empty global">Noch keine FRITZ!Box-Kanaldaten gefunden. Prüfe, ob die Integration geladen ist und die Kanal-Sensoren Attribute wie <code>router_host</code> und <code>channels</code> besitzen.</div>`;
 
     this.shadowRoot.innerHTML = `
       <style>
@@ -737,7 +840,7 @@ class FritzboxWlanCard extends HTMLElement {
         .band{min-width:0;border:1px solid var(--divider-color);border-radius:10px;padding:12px}
         .band-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px}
         h3{font-size:1rem;margin:0;font-weight:600}.pill{font-size:.72rem;padding:4px 8px;border-radius:999px;background:var(--label-badge-background-color,var(--secondary-background-color));white-space:nowrap}.pill.muted{color:var(--secondary-text-color)}
-        .chart-wrap{width:100%;overflow:hidden}.chart-wrap svg{display:block;width:100%;height:auto;max-height:220px}
+        .chart-wrap{width:100%;overflow-x:auto;overflow-y:hidden}.chart-wrap svg{display:block;width:100%;min-width:340px;height:auto;max-height:220px}
         .grid{stroke:var(--divider-color);stroke-width:1}.tick{font-size:11px;fill:var(--secondary-text-color)}.value{font-size:10px;fill:var(--primary-text-color)}
         .bar{fill:var(--info-color,#42a5f5)}.bar.current{fill:var(--success-color,#66bb6a)}.bar.interference{fill:var(--warning-color,#ffb300)}.bar.blocked{fill:var(--disabled-text-color,#999)}
         .airtime-title{font-size:.82rem;font-weight:600;margin:16px 0 4px}.line{fill:none;stroke-width:2.5;stroke-linecap:round;stroke-linejoin:round}.line.tx{stroke:var(--success-color,#43a047)}.line.rx{stroke:var(--info-color,#42a5f5)}.legend{display:flex;flex-wrap:wrap;gap:8px 14px;font-size:.75rem;color:var(--secondary-text-color)}.key{display:inline-block;width:10px;height:3px;vertical-align:middle;margin-right:5px}.txkey{background:var(--success-color,#43a047)}.rxkey{background:var(--info-color,#42a5f5)}
@@ -774,12 +877,21 @@ class FritzboxWlanCard extends HTMLElement {
         .live-details,.diagnosis-report{border:1px solid var(--divider-color);border-radius:8px;padding:8px;margin-top:10px;font-size:.78rem}
         .live-details>summary,.diagnosis-report>summary{cursor:pointer;font-weight:600;line-height:1.6}
         .diagnosis-report textarea{display:block;width:100%;box-sizing:border-box;resize:vertical;min-height:110px;margin-top:8px;border:1px solid var(--divider-color);border-radius:6px;background:var(--card-background-color);color:var(--primary-text-color);padding:8px;font:inherit;line-height:1.45}
-        @media(max-width:600px){ha-card{padding:12px}.bands,.comparison-bands{grid-template-columns:1fr}.bands{padding:8px}.stats{gap:6px 12px}}
+        ha-card{container-type:inline-size}
+        .detailed .bands,.detailed .comparison-bands{grid-template-columns:repeat(auto-fit,minmax(min(100%,360px),1fr))}
+        .history-buttons button.history-default{background:var(--secondary-background-color);border-color:var(--primary-color);font-weight:600}
+        .band-head{flex-wrap:wrap}.pill{white-space:normal;overflow-wrap:anywhere}
+        @container (max-width:560px){.bands,.comparison-bands,.detailed .bands,.detailed .comparison-bands{grid-template-columns:minmax(0,1fr)}.bands{padding:8px}.stats{gap:6px 12px}.router-head,.comparison,.diagnosis-overview{padding:10px}}
+        @media(max-width:600px){ha-card{padding:12px}.bands,.comparison-bands,.detailed .bands,.detailed .comparison-bands{grid-template-columns:minmax(0,1fr)}.bands{padding:8px}.stats{gap:6px 12px}}
       </style>
-      <ha-card><div class="main-title">${this._esc(this._config.title)}</div>${content}</ha-card>`;
+      <ha-card class="${this._config.layout}">${this._config.title?`<div class="main-title">${this._esc(this._config.title)}</div>`:""}${content}</ha-card>`;
     for (const wrap of this.shadowRoot.querySelectorAll?.("div.scan-table-wrap[data-scan-key]") || []) {
       const position = scroll.get(wrap.dataset.scanKey);
       if (position) [wrap.scrollTop, wrap.scrollLeft] = position;
+    }
+    for (const wrap of this.shadowRoot.querySelectorAll?.("[data-chart-kind]")||[]) {
+      const position=chartScroll.get(chartKey(wrap));
+      if (position!==undefined) wrap.scrollLeft=position;
     }
     if (reportSelection) {
       const report=this.shadowRoot.querySelector?.("textarea[data-diagnosis-report]");
@@ -807,9 +919,146 @@ class FritzboxWlanCard extends HTMLElement {
   }
 }
 
+/* Native controls avoid depending on private HA frontend component APIs. */
+class FritzboxWlanCardEditor extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({mode:"open"});
+    this._raw={type:"custom:fritzbox-wlan-card"};
+    this._config=normalizeWlanConfig(this._raw);
+    this._hosts=[];
+    this.shadowRoot.addEventListener("change",event=>this._changed(event.target));
+    this.shadowRoot.addEventListener("input",event=>{
+      if (event.target?.dataset?.field==="title") this._changed(event.target);
+    });
+    this._render();
+  }
+
+  setConfig(config) {
+    const raw=config===undefined?{type:"custom:fritzbox-wlan-card"}:config && typeof config==="object"&&!Array.isArray(config)?{...config}:config;
+    try {
+      const normalized=normalizeWlanConfig(raw);
+      if (!this._error&&JSON.stringify(raw)===JSON.stringify(this._raw)) return;
+      this._config=normalized;
+      this._raw=raw;
+      this._error=null;
+    } catch (error) {
+      this._error=String(error.message||error);
+    }
+    this._render(false);
+  }
+
+  set hass(hass) {
+    const hosts=wlanRouterHosts(hass);
+    if (JSON.stringify(hosts)===JSON.stringify(this._hosts)) return;
+    this._hosts=hosts;
+    this._render(true);
+  }
+
+  _changed(target) {
+    if (this._error||!target?.dataset) return;
+    const {field,routerHost,bandKey}=target.dataset;
+    let patch;
+    if (field==="title") patch={title:target.value};
+    else if (field==="layout"&&["compact","detailed"].includes(target.value)) patch={layout:target.value};
+    else if (field==="history_hours"&&["24","168"].includes(target.value)) patch={history_hours:Number(target.value)};
+    else if (CARD_SECTIONS.some(([key])=>key===field)) patch={[field]:Boolean(target.checked)};
+    else if (field==="all_routers") patch={routers:target.checked?null:[...this._hosts]};
+    else if (routerHost!==undefined&&this._config.routers!==null) {
+      const selected=new Set(this._config.routers);
+      if (target.checked) selected.add(routerHost); else selected.delete(routerHost);
+      patch={routers:[...selected]};
+    } else if (WLAN_BANDS.some(([key])=>key===bandKey)) {
+      const selected=new Set(this._config.bands);
+      if (target.checked) selected.add(bandKey); else selected.delete(bandKey);
+      patch={bands:WLAN_BANDS.map(([key])=>key).filter(key=>selected.has(key))};
+    }
+    if (!patch) return;
+    const next={...this._raw,...patch};
+    if (JSON.stringify(next)===JSON.stringify(this._raw)) return;
+    // Keep unrecognized HA fields such as type, visibility and grid_options.
+    this._config=normalizeWlanConfig(next);
+    this._raw=next;
+    // Native text input stays in place while typing; the preview receives input immediately.
+    if (field!=="title") this._render();
+    this.dispatchEvent(new CustomEvent("config-changed",{detail:{config:next},bubbles:true,composed:true}));
+  }
+
+  _render(preserveDraft=false) {
+    if (!this.shadowRoot) return;
+    if (this._error) {
+      this.shadowRoot.innerHTML=`<p role="alert">Kartenkonfiguration prüfen: ${escapeWlan(this._error)}. Bitte im YAML-Editor korrigieren.</p>`;
+      return;
+    }
+    const a=this._config,esc=escapeWlan;
+    const active=this.shadowRoot.activeElement;
+    const focused=active?.dataset;
+    const draftTitle=preserveDraft&&focused?.field==="title"&&active.value!==a.title?active.value:null;
+    const selection=focused?.field==="title"?[active.selectionStart,active.selectionEnd]:null;
+    const checkbox=(data,label,checked,disabled=false)=>`<label class="check"><input type="checkbox" ${data}${checked?" checked":""}${disabled?" disabled":""}><span>${esc(label)}</span></label>`;
+    const available=new Set(this._hosts);
+    const routerOptions=[...new Set([...this._hosts,...(a.routers||[])])].sort((x,y)=>x.localeCompare(y,undefined,{numeric:true}));
+    this.shadowRoot.innerHTML=`<style>
+      :host{display:block;color:var(--primary-text-color);font-family:var(--paper-font-body1_-_font-family,Roboto,Arial,sans-serif);font-size:.9rem}
+      .editor{display:grid;gap:14px;min-width:0;padding:4px 0}
+      fieldset{margin:0;min-width:0;box-sizing:border-box;border:1px solid var(--divider-color,#aaa);border-radius:8px;padding:12px;display:grid;gap:8px}
+      legend{font-weight:600;padding:0 6px}.control{display:grid;gap:5px;font-weight:500;min-width:0}
+      input[type=text],select{width:100%;min-width:0;box-sizing:border-box;border:1px solid var(--divider-color,#aaa);background:var(--card-background-color,#fff);color:var(--primary-text-color,#202124);border-radius:6px;padding:9px;font:inherit}
+      .check{display:flex;align-items:flex-start;gap:8px;line-height:1.45;overflow-wrap:anywhere;cursor:pointer;min-height:26px}
+      .check input{accent-color:var(--primary-color,#0876bd);margin:3px 0 0;width:17px;height:17px;flex:none}
+      .check:has(input:disabled){opacity:.65;cursor:default}
+      .choices{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:7px 10px}
+      .note{font-size:.78rem;color:var(--secondary-text-color);line-height:1.45;margin:0}
+      .notice{font-size:.8rem;color:var(--warning-color,#986600);margin:0}
+      input:focus-visible,select:focus-visible{outline:2px solid var(--primary-color,#0876bd);outline-offset:2px}
+    </style>
+    <div class="editor">
+      <fieldset><legend>Darstellung</legend>
+        <label class="control">Kartentitel<input type="text" data-field="title" value="${esc(draftTitle??a.title)}"></label>
+        <label class="control">Ansicht<select data-field="layout">
+          <option value="compact"${a.layout==="compact"?" selected":""}>Kompakt · Live-Details eingeklappt</option>
+          <option value="detailed"${a.layout==="detailed"?" selected":""}>Ausführlich · Live-Details geöffnet</option>
+        </select></label>
+      </fieldset>
+      <fieldset><legend>Router und Mesh-Geräte</legend>
+        ${checkbox('data-field="all_routers"',"Alle Router automatisch anzeigen",a.routers===null)}
+        <div class="choices">${routerOptions.map(host=>checkbox(`data-router-host="${esc(host)}"`,host+(available.has(host)?"":" (derzeit nicht gefunden)"),a.routers===null||a.routers.includes(host),a.routers===null)).join("")}</div>
+        ${routerOptions.length?"":'<p class="note">Noch keine Router entdeckt. Die Auswahl erscheint, sobald die Integration Daten liefert.</p>'}
+        ${a.routers!==null&&!a.routers.length?'<p class="notice">Keine Router ausgewählt; die Karte zeigt keine Daten.</p>':""}
+      </fieldset>
+      <fieldset><legend>Frequenzbänder</legend><div class="choices">
+        ${WLAN_BANDS.map(([key,label])=>checkbox(`data-band-key="${key}"`,label,a.bands.includes(key))).join("")}</div>
+        ${a.bands.length?"":'<p class="notice">Keine Frequenzbänder ausgewählt.</p>'}
+      </fieldset>
+      <fieldset><legend>Sichtbare Bereiche</legend><div class="choices">
+        ${CARD_SECTIONS.map(([key,label])=>checkbox(`data-field="${key}"`,label,a[key])).join("")}</div>
+      </fieldset>
+      <fieldset><legend>Verlaufsdiagramme</legend><label class="control">Standardzeitraum
+        <select data-field="history_hours"${a.show_history?"":" disabled"}>
+          <option value="24"${a.history_hours===24?" selected":""}>24 Stunden</option>
+          <option value="168"${a.history_hours===168?" selected":""}>7 Tage</option>
+        </select></label>
+        <p class="note">Verläufe werden erst durch Auswahl eines Zeitraums in der Karte abgerufen.</p>
+      </fieldset>
+    </div>`;
+    // Keep typing/keyboard focus during router discovery and HA config echoes.
+    if (focused && (focused.field||focused.routerHost!==undefined||focused.bandKey)) {
+      for (const control of this.shadowRoot.querySelectorAll("input,select")) {
+        const d=control.dataset;
+        if (d.field===focused.field&&d.routerHost===focused.routerHost&&d.bandKey===focused.bandKey&&!control.disabled) {
+          control.focus({preventScroll:true});
+          if (selection&&control.setSelectionRange) control.setSelectionRange(...selection);
+          break;
+        }
+      }
+    }
+  }
+}
+
+if (!customElements.get("fritzbox-wlan-card-editor")) customElements.define("fritzbox-wlan-card-editor",FritzboxWlanCardEditor);
 if (!customElements.get("fritzbox-wlan-card")) customElements.define("fritzbox-wlan-card", FritzboxWlanCard);
 window.customCards = window.customCards || [];
 if (!window.customCards.some(card => card.type === "fritzbox-wlan-card")) {
-  window.customCards.push({ type: "fritzbox-wlan-card", name: "FRITZ!Box WLAN-Kanalbelegung", description: "Eigene WLAN-Kanaldiagramme für alle FRITZ!Box Mesh-Knoten", preview: true });
+  window.customCards.push({ type: "fritzbox-wlan-card", name: "FRITZ!Box WLAN-Kanalbelegung", description: "Konfigurierbare WLAN-Kanaldiagramme und Diagnose für FRITZ!Box und Mesh", preview: true, documentationURL: "https://github.com/mksp1996/FRITZ-Box-WLAN-Kanalbelegung#eigene-lovelace-karte" });
 }
 console.info(`%c FRITZ!Box WLAN Card %c ${CARD_VERSION} `, "color:white;background:#0876bd;font-weight:bold", "color:#0876bd;background:white;font-weight:bold");
