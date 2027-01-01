@@ -1,5 +1,5 @@
 /* FRITZ!Box WLAN custom Lovelace card - no third-party frontend dependencies. */
-const CARD_VERSION = "0.14.0";
+const CARD_VERSION = "0.15.0";
 const DIAGNOSIS_STATES = ["Auffällig", "Beobachten", "Unauffällig", "Nicht bewertbar"];
 const MESH_DIFFERENCE = 30;
 const CHANNEL_CHANGE_REVIEW = 3;

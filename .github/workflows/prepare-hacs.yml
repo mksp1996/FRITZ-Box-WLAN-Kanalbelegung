@@ -33,7 +33,7 @@ jobs:
           assert manifest.get("version"), manifest
           assert (root / "config_flow.py").is_file()
           assert f'const CARD_VERSION = "{manifest["version"]}";' in (root / "www/fritzbox-wlan-card.js").read_text()
-          options = {"scan_interval", "warning_threshold", "warning_polls", "window_polls", "notify_high_airtime"}
+          options = {"scan_interval", "warning_threshold", "warning_polls", "window_polls", "notify_high_airtime", "alert_confirm_polls", "notify_channel_flags", "emit_alert_events", "alerts_24ghz", "alerts_5ghz", "alerts_6ghz"}
           for path in (root / "strings.json", root / "translations/de.json", root / "translations/en.json"):
               assert set(json.loads(path.read_text())["options"]["step"]["init"]["data"]) == options
           print(f"Validated {manifest['domain']} {manifest['version']}")

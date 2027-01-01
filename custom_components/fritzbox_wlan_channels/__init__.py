@@ -15,6 +15,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.update_coordinator import TimestampDataUpdateCoordinator, UpdateFailed
 
+from .alerts import AlertManager, EVENT_WLAN_ALERT
 from .client import FritzBoxApiError, FritzBoxClient
 from .const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME, DOMAIN
 from .monitoring import RouterMonitor
@@ -43,6 +44,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     settings = MonitoringSettings.from_options(entry.options)
     monitor = RouterMonitor(settings)
     notifications = NotificationManager(settings, entry.entry_id, entry.title)
+    alerts = AlertManager(settings, entry.entry_id, entry.title)
     notification_lock = asyncio.Lock()
     notifications_closed = False
 
@@ -57,16 +59,24 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             logging.getLogger(__name__).warning("WLAN-Hinweis konnte nicht aktualisiert werden: %s", err)
             return False
 
+    def emit_alert(payload):
+        try:
+            hass.bus.async_fire(EVENT_WLAN_ALERT, payload)
+        except HomeAssistantError as err:
+            logging.getLogger(__name__).warning("WLAN-Ereignis konnte nicht gesendet werden: %s", err)
+
     async def async_sync_notifications(results):
         async with notification_lock:
             if not notifications_closed:
                 await notifications.sync(results, async_send_notification)
+                await alerts.sync(results, async_send_notification, emit_alert)
 
     async def async_close_notifications():
         nonlocal notifications_closed
         notifications_closed = True
         async with notification_lock:
             await notifications.sync({}, async_send_notification)
+            await alerts.close(async_send_notification)
 
     async def async_update_data():
         try:

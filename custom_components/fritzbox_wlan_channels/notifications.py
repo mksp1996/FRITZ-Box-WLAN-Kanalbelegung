@@ -14,7 +14,11 @@ class NotificationManager:
     async def sync(self, results, send):
         """Apply transitions; send(action, payload) returns True on success."""
         for key, label in BANDS:
-            active = self.settings.notify_high_airtime and results.get(key, {}).get("airtime_warning") == "Erhöht"
+            active = (
+                self.settings.notify_high_airtime
+                and getattr(self.settings, f"alerts_{key}")
+                and results.get(key, {}).get("airtime_warning") == "Erhöht"
+            )
             if active == self._active[key]:
                 continue
             payload = {"notification_id": f"{DOMAIN}_{self.entry_id}_{key}_high_airtime"}

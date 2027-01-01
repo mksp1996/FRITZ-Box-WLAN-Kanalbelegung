@@ -16,6 +16,7 @@ Home-Assistant-Integration zur Anzeige der WLAN-Kanalbelegung und Funkumgebung e
 - Einstellbare WLAN-Überwachung pro Router einschließlich Abfrageintervall, Warnschwelle, Messfenster, getrennten TX-/RX-Durchschnitts- und Spitzenwerten sowie optionalen Home-Assistant-Benachrichtigungen.
 - Intelligente WLAN-Diagnose mit eigenem Diagnose-Sensor pro Frequenzband, Hinweisen zu Netzdichte, AVM-Einzelwerten, Kanalflags, 2,4-GHz-Referenzmodell, Mesh-Unterschieden und dokumentierten Kanalwechsel-Häufungen.
 - WLAN-Langzeitanalyse je Router und Frequenzband über 24 Stunden oder sieben Tage: historische TX-/RX- und Umgebungsindex-Stundenmittel, Spitzenwerte, dokumentierte Kanalwechsel und automatische Zusammenfassung auf Grundlage der vorhandenen Recorder-Historie.
+- Optionale WLAN-Automationsereignisse, bestätigte Kanalhinweise und auswählbare Meldebänder pro Router; keine zusätzlichen Routerabfragen.
 - Visueller Lovelace-Karteneditor mit Router- und Frequenzband-Auswahl, kompaktem oder ausführlichem Layout, Sichtbarkeit einzelner Bereiche und bevorzugtem Verlaufszeitraum.
 - Eigene Lovelace-Karte mit Kanaldiagrammen, Messkurven und Vergleich der eingerichteten FRITZ!Box-/Mesh-Knoten; die Spalten passen sich der verfügbaren Kartenbreite an.
 - Lokale Abfrage im Heimnetz; keine externe Cloud-Verbindung ist für den Datenabruf vorgesehen.
@@ -242,15 +243,63 @@ Der Umgebungsindex ist ebenfalls als Messwert (`measurement`) mit der Einheit Pu
 | Warnschwelle je TX-/RX-Einzelwert | 80 % | 1–100 % |
 | Erhöhte Abrufe in Folge | 3 | 1–10 |
 | Gleitendes Messfenster | 10 Abrufe | 3–30 |
-| Home-Assistant-Benachrichtigungen | Aus | An/Aus |
+| Home-Assistant-Benachrichtigungen bei erhöhten AVM-Einzelwerten | Aus | An/Aus |
+| Bestätigungsabrufe für neue Hinweise und Entwarnungen | 2 | 1–10 |
+| Benachrichtigung bei blockiertem Kanal oder gemeldeter Störung | Aus | An/Aus |
+| Ereignisse für WLAN-Automationen | Aus | An/Aus |
+| Meldungen für 2,4 / 5 / 6 GHz | Jeweils an | Je Band an/aus |
 
 Nach dem Speichern wird der Eintrag neu geladen und die Beobachtungen beginnen erneut. Bei 60 Sekunden Intervall ist eine Empfehlung frühestens beim dritten gültigen Abruf möglich (etwa zwei Minuten nach dem ersten). Längere Intervalle schonen die FRITZ!Box; die tatsächliche Abfragezeit kann abweichen.
 
 ### Benachrichtigungen
 
-Wenn aktiviert, wird für jeden Router und jedes Frequenzband einmal pro Warnphase eine dauerhafte Benachrichtigung in der Home-Assistant-Oberfläche erstellt. Bei Unterschreiten der Schwelle, fehlenden Daten oder Entladen des Eintrags wird dieselbe Benachrichtigung entfernt. Manuelles Wegklicken erzeugt während derselben Warnphase keine neue Nachricht. Es werden keine Push-Nachrichten an Mobilgeräte verschickt; hierfür kann eine eigene Automation auf den Zustand `Erhöht` des Auslastungshinweis-Sensors reagieren.
+Wenn aktiviert, wird für jeden Router und jedes ausgewählte Frequenzband einmal pro Warnphase eine dauerhafte Benachrichtigung in der Home-Assistant-Oberfläche erstellt. Bei Unterschreiten der Schwelle, fehlenden Daten oder Entladen des Eintrags wird dieselbe Benachrichtigung entfernt. Manuelles Wegklicken erzeugt während derselben Warnphase keine neue Nachricht. Es werden keine Push-Nachrichten an Mobilgeräte verschickt; hierfür kann eine eigene Automation auf den Zustand `Erhöht` des Auslastungshinweis-Sensors reagieren.
 
 Der Auslastungshinweis behält seine bisherige Entitäts-ID. Seit v0.10.0 setzt er standardmäßig mehrere hohe Abrufe voraus; um das Verhalten von v0.9.0 wiederherzustellen, stelle die erforderliche Abrufzahl auf 1. Kanalempfehlungen benötigen immer drei geeignete Abrufe.
+
+## Erweiterte Benachrichtigungen und Automationen (ab v0.15.0)
+
+In den Integrationsoptionen lassen sich pro Router die Meldebänder (2,4 / 5 / 6 GHz), zusätzliche Kanalhinweise und Automationsereignisse getrennt aktivieren. Neue Kanalhinweise und Ereignisse sind standardmäßig aus; vorhandene Einstellungen bleiben erhalten. Die Meldebänder steuern beide Arten dauerhafter Benachrichtigungen und die neuen Ereignisse, nicht Sensoren oder Diagramme.
+
+- **Kanalhinweis:** Eine separate dauerhafte Home-Assistant-Benachrichtigung entsteht, wenn FRITZ!OS beim aktuellen Kanal in der eingestellten Zahl aufeinanderfolgender Abrufe eine Blockierung oder Störung meldet. Erst ebenso viele Abrufe mit beiden Flags ausdrücklich `false` beenden den Hinweis. Ein unbekanntes Flag ist keine Entwarnung. Der Hinweis beschreibt die zuletzt bestätigte Beobachtung; er bleibt bei Datenlücken bestehen und wird beim Entladen entfernt.
+- **Automationsereignis:** Wenn aktiviert, veröffentlicht die Integration `fritzbox_wlan_channels_alert` auf dem lokalen Home-Assistant-Ereignisbus. Die Zustandsautomaten sind pro Eintrag, Frequenzband und Meldungsart unabhängig. Während einer bestätigten Episode wird nur ein Startereignis ausgelöst; die Entwarnung benötigt mehrere gültige Abrufe. Manuelles Wegklicken eines dauerhaften Kanalhinweises erzeugt keine neue Meldung in derselben Episode. Die bisherige Airtime-Benachrichtigung behält ihre eigene Logik (sofortiges Entfernen bei Unterschreiten der Schwelle oder fehlenden Daten).
+- **Datenlücken:** Ein zuvor beobachtetes Frequenzband meldet fehlende Kanalinformation erst nach der Bestätigungszahl fehlender Abrufe und die Wiederverfügbarkeit nach derselben Zahl gültiger Kanalangaben. Ein nie gemeldetes Band (z. B. 6 GHz bei einem älteren Gerät) erzeugt keine Ausfallmeldung. Ein Datenereignis betrifft nur die Verfügbarkeit des aktuellen Kanals, nicht sämtliche Telemetrie oder die Internetverbindung.
+
+| `kind` | `phase` | Bedeutung |
+|---|---|---|
+| `high_airtime` | `started` / `resolved` | Bestehender bestätigter Auslastungshinweis / bestätigte TX- und RX-Einzelwerte unter Schwelle |
+| `channel_flags` | `started` / `resolved` | Gemeldete Blockierung oder Störung / beide Flags bestätigt falsch |
+| `channel_data` | `unavailable` / `restored` | Kanalinformation eines zuvor beobachteten Bands fehlt / ist wieder verfügbar |
+
+Jedes Ereignis enthält `entry_id`, `router_name`, `frequency_band` (`24ghz`, `5ghz`, `6ghz`), `band_label`, `kind`, `phase`, `channel`, `blocked`, `interference`, `airtime_warning` und `threshold_percent`. Unbekannte Messdaten sind `null`. Weder Zugangsdaten noch SSIDs, MAC-Adressen oder rohe Scanlisten werden in den Ereignissen übertragen. Die Ereignisdaten beziehen sich auf den auslösenden Abruf, der Sensorzustand kann während der Aktualisierung noch den vorherigen Abruf zeigen.
+
+### Beispielautomation: WLAN-Störung auf 5 GHz
+
+Aktiviere zuerst die Automationsereignisse beim betreffenden Router. In **Entwicklerwerkzeuge → Ereignisse** kannst du auf `fritzbox_wlan_channels_alert` lauschen und die Daten (einschließlich der `entry_id`) kontrollieren. Die folgende YAML-Automation schreibt eine lokale Meldung ins Logbuch:
+
+```yaml
+alias: WLAN – bestätigter Kanalhinweis auf 5 GHz
+triggers:
+  - trigger: event
+    event_type: fritzbox_wlan_channels_alert
+    event_data:
+      kind: channel_flags
+      phase: started
+      frequency_band: 5ghz
+actions:
+  - action: logbook.log
+    data:
+      name: WLAN-Kanalhinweis
+      message: >-
+        {{ trigger.event.data.router_name }}:
+        gemeldete Kanalblockierung oder Störung auf Kanal
+        {{ trigger.event.data.channel }}
+mode: queued
+```
+
+Optional kann unter `event_data` zusätzlich nach einer konkreten `entry_id` gefiltert werden. Für Entwarnungen oder Datenlücken dieselbe Struktur mit den entsprechenden Werten aus der Tabelle verwenden. Mobile Push-Mitteilungen können als eigene Aktion konfiguriert werden, werden aber nicht automatisch eingerichtet. Siehe auch [Home Assistant – Event-Trigger](https://www.home-assistant.io/triggers/event/).
+
+Die Episoden werden nur im Arbeitsspeicher gehalten: Nach einem Neustart oder Neuladen startet die Bestätigung neu; bereits bestehende Probleme können erneut gemeldet werden. Eine fehlgeschlagene Messung unterbricht Bestätigungsfolgen und löst keine Entwarnung aus. Nach Wiederverfügbarkeit sind neue gültige Beobachtungen nötig. Die Integration nimmt keine WLAN-Kanaländerungen vor und erstellt selbst keine Automationen. Die Ereignisse sind Hinweise auf gemeldete Felder, keine Garantie für Funkqualität.
 
 ## WLAN-Langzeitanalyse (ab v0.12.0)
 

@@ -25,7 +25,13 @@
           "warning_threshold": "Threshold per TX/RX value (%, 1–100)",
           "warning_polls": "Consecutive high polls (1–10)",
           "window_polls": "Observation window (polls, 3–30)",
-          "notify_high_airtime": "Home Assistant notification for sustained high values"
+          "notify_high_airtime": "Home Assistant notification for sustained high values",
+          "alert_confirm_polls": "Confirmation polls for new alerts and recoveries (1–10)",
+          "notify_channel_flags": "Notification for confirmed blocked channel or reported interference",
+          "emit_alert_events": "Enable WLAN automation events",
+          "alerts_24ghz": "Alerts for 2.4 GHz",
+          "alerts_5ghz": "Alerts for 5 GHz",
+          "alerts_6ghz": "Alerts for 6 GHz"
         }
       }
     }

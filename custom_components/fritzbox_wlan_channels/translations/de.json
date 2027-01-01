@@ -25,7 +25,13 @@
           "warning_threshold": "Warnschwelle je TX-/RX-Einzelwert (%, 1–100)",
           "warning_polls": "Erhöhte Abrufe in Folge (1–10)",
           "window_polls": "Messfenster in Abrufen (3–30)",
-          "notify_high_airtime": "Benachrichtigung in Home Assistant bei dauerhaft hoher Auslastung"
+          "notify_high_airtime": "Benachrichtigung in Home Assistant bei dauerhaft hoher Auslastung",
+          "alert_confirm_polls": "Bestätigungsabrufe für neue Hinweise und Entwarnungen (1–10)",
+          "notify_channel_flags": "Benachrichtigung bei bestätigter Kanalblockierung oder gemeldeter Störung",
+          "emit_alert_events": "Ereignisse für WLAN-Automationen aktivieren",
+          "alerts_24ghz": "Meldungen für 2,4 GHz",
+          "alerts_5ghz": "Meldungen für 5 GHz",
+          "alerts_6ghz": "Meldungen für 6 GHz"
         }
       }
     }

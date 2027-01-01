@@ -9,7 +9,7 @@ from homeassistant.core import callback
 
 from .client import FritzBoxApiError, FritzBoxClient
 from .const import CONF_HOST, DOMAIN
-from .settings import CONF_NOTIFY, LIMITS, MonitoringSettings
+from .settings import BOOLEAN_DEFAULTS, LIMITS, MonitoringSettings
 
 
 class FritzBoxWlanConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
@@ -62,5 +62,6 @@ class FritzBoxWlanOptionsFlow(config_entries.OptionsFlowWithReload):
             )
             for key, (_default, low, high) in LIMITS.items()
         }
-        schema[vol.Required(CONF_NOTIFY, default=settings.notify_high_airtime)] = bool
+        for key in BOOLEAN_DEFAULTS:
+            schema[vol.Required(key, default=getattr(settings, key))] = bool
         return self.async_show_form(step_id="init", data_schema=vol.Schema(schema))
